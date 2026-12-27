@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB Mass Storage Class (Class 8, Subclass 6 SCSI, Protocol 80 Bulk-Only) -->
+    <usb-device class="8" subclass="6" protocol="80" />
+    <!-- Fallback for general USB mass storage devices -->
+    <usb-device class="8" />
+</resources>
