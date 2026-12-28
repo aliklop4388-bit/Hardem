@@ -250,17 +250,9 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                 marginStart = dp(4)
             }
-                    setOnClickListener {
-            Toast.makeText(
-                this@MainActivity,
-                "مسار الحفظ الفعلي:\n${outputFolder.absolutePath}",
-                Toast.LENGTH_LONG
-            ).show()
-            VaultAuditBridge.runAuditIfEnabledAsync(lifecycleScope, this@MainActivity, outputFolder) { result ->
-                appendLog(result.summary)
-                Toast.makeText(this@MainActivity, result.summary, Toast.LENGTH_SHORT).show()
-            }
-                    }
+            setOnClickListener { onExportClicked() }
+        }
+
         btnBar.addView(btnStartScan)
         btnBar.addView(btnExport)
         root.addView(btnBar)
@@ -277,6 +269,31 @@ class MainActivity : AppCompatActivity() {
         root.addView(tvFooter)
 
         return root
+    }
+
+    private fun onExportClicked() {
+        Toast.makeText(
+            this@MainActivity,
+            "مسار الحفظ الفعلي:\n${outputFolder.absolutePath}",
+            Toast.LENGTH_LONG
+        ).show()
+
+        lifecycleScope.launch {
+            try {
+                VaultAuditBridge.runAuditIfEnabledAsync(
+                    context = this@MainActivity,
+                    outputDir = outputFolder
+                ) { result ->
+                    runOnUiThread {
+                        appendLog("AUDIT :: ${result.summary}")
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    appendLog("AUDIT_SKIP :: ${e.message ?: "BRIDGE_UNAVAILABLE"}")
+                }
+            }
+        }
     }
 
     private fun onStartScanClicked() {
