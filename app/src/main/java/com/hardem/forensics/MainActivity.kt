@@ -250,15 +250,17 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                 marginStart = dp(4)
             }
-            setOnClickListener {
-                Toast.makeText(
-                    this@MainActivity,
-                    "مسار الحفظ الفعلي:\n${outputFolder.absolutePath}",
-                    Toast.LENGTH_LONG
-                ).show()
+                    setOnClickListener {
+            Toast.makeText(
+                this@MainActivity,
+                "مسار الحفظ الفعلي:\n${outputFolder.absolutePath}",
+                Toast.LENGTH_LONG
+            ).show()
+            VaultAuditBridge.runAuditIfEnabledAsync(lifecycleScope, this@MainActivity, outputFolder) { result ->
+                appendLog(result.summary)
+                Toast.makeText(this@MainActivity, result.summary, Toast.LENGTH_SHORT).show()
             }
-        }
-
+                    }
         btnBar.addView(btnStartScan)
         btnBar.addView(btnExport)
         root.addView(btnBar)
