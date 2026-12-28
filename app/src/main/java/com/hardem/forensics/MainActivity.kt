@@ -31,7 +31,6 @@ import java.util.LinkedList
 /**
  * Hardem Forensic Raw-Sector Carver UI
  * Custom Vanguard Industrial Telemetry Interface
- * Developer: Bilal Shehadeh Abu Ali
  */
 class MainActivity : AppCompatActivity() {
 
@@ -102,7 +101,9 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+        @Suppress("DEPRECATION")
         window.statusBarColor = Color.parseColor("#050608")
+        @Suppress("DEPRECATION")
         window.navigationBarColor = Color.parseColor("#050608")
 
         setContentView(buildForensicLayout())
@@ -257,9 +258,9 @@ class MainActivity : AppCompatActivity() {
         btnBar.addView(btnExport)
         root.addView(btnBar)
 
-        // 6. FOOTER WITH DEVELOPER ATTRIBUTION
+        // 6. FOOTER
         val tvFooter = TextView(this).apply {
-            text = "TARGET: /Downloads/Hardem_Vault  //  DEV: Bilal Shehadeh Abu Ali"
+            text = "TARGET: /Downloads/Hardem_Vault  //  SYS.HARDEM"
             setTextColor(textMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
             typeface = Typeface.MONOSPACE
@@ -272,28 +273,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onExportClicked() {
+        val targetDir = outputFolder
+        if (!targetDir.exists()) {
+            targetDir.mkdirs()
+        }
+        appendLog("EXPORT :: TARGET -> ${targetDir.absolutePath}")
         Toast.makeText(
             this@MainActivity,
-            "مسار الحفظ الفعلي:\n${outputFolder.absolutePath}",
+            "مسار الحفظ الفعلي:\n${targetDir.absolutePath}",
             Toast.LENGTH_LONG
         ).show()
-
-        lifecycleScope.launch {
-            try {
-                VaultAuditBridge.runAuditIfEnabledAsync(
-                    context = this@MainActivity,
-                    outputDir = outputFolder
-                ) { result ->
-                    runOnUiThread {
-                        appendLog("AUDIT :: ${result.summary}")
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    appendLog("AUDIT_SKIP :: ${e.message ?: "BRIDGE_UNAVAILABLE"}")
-                }
-            }
-        }
     }
 
     private fun onStartScanClicked() {
@@ -415,6 +404,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
+            @Suppress("DEPRECATION")
             registerReceiver(usbReceiver, filter)
         }
     }
