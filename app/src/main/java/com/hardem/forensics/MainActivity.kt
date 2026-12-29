@@ -396,21 +396,32 @@ class MainActivity : AppCompatActivity() {
         appendLog("CARVER :: STARTING RAW SECTOR SCAN -> ${outputFolder.absolutePath}")
 
         val engine = UsbScannerEngine(
-            context = this,
             usbManager = usbManager,
-            device = device,
-            outputDir = outputFolder,
-            onLog = { line -> runOnUiThread { appendLog(line) } },
-            onProgress = { rateMb, blockSize, pct, sectorOffset ->
+            outputDir = outputFolder
+        )
+        scannerEngine = engine
+
+        val listener = object : UsbScannerEngine.Listener {
+            override fun onLog(line: String, isMatch: Boolean) {
+                runOnUiThread { appendLog(line) }
+            }
+
+            override fun onProgress(scannedSectors: Long, totalSectors: Long, speedMbPerSec: Double) {
                 runOnUiThread {
-                    val rateStr = String.format(Locale.US, "%.1f", rateMb)
-                    tvMetrics.text = "[ RATE: $rateStr MB/s ]  [ BLOCK: ${blockSize}B ]  [ PROGRESS: $pct% ]"
-                    sectorMapView.updateProgress(pct, sectorOffset)
+                    val pct = if (totalSectors > 0L) {
+                        ((scannedSectors * 100L) / totalSectors).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    val rateStr = String.format(Locale.US, "%.1f", speedMbPerSec)
+                    tvMetrics.text = "[ RATE: $rateStr MB/s ]  [ BLOCK: 512B ]  [ PROGRESS: $pct% ]"
+                    sectorMapView.updateProgress(pct, scannedSectors * 512L)
                 }
-            },
-            onFileCarved = { ext ->
+            }
+
+            override fun onFileRecovered(item: UsbScannerEngine.RecoveredFile) {
                 runOnUiThread {
-                    when (ext.lowercase(Locale.US)) {
+                    when (item.ext.lowercase(Locale.US)) {
                         "jpg", "jpeg" -> jpgCount++
                         "png" -> pngCount++
                         "pdf" -> pdfCount++
@@ -419,19 +430,28 @@ class MainActivity : AppCompatActivity() {
                     }
                     updateClusterCounters()
                 }
-            },
-            onFinished = { summary ->
+            }
+
+            override fun onFinished(totalFound: Int) {
                 runOnUiThread {
                     isScanning = false
                     btnStartScan.text = "تشغيل المسح الخام ▶"
-                    appendLog("CARVER :: COMPLETE -> $summary")
+                    appendLog("CARVER :: COMPLETE -> TOTAL=$totalFound")
                 }
             }
-        )
-        scannerEngine = engine
+
+            override fun onError(message: String) {
+                runOnUiThread {
+                    isScanning = false
+                    btnStartScan.text = "تشغيل المسح الخام ▶"
+                    appendLog("CARVER :: ERROR -> $message")
+                }
+            }
+        }
+
         scannerJob?.cancel()
         scannerJob = lifecycleScope.launch {
-            engine.startScan()
+            engine.startRawScan(device, listener)
         }
     }
 
