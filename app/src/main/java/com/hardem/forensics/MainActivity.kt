@@ -64,9 +64,13 @@ class MainActivity : AppCompatActivity() {
     private var isScanning = false
     private var isExporting = false
 
-    private val outputFolder: File by lazy {
+    private val vaultFolder: File by lazy {
         val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        File(docs, "Hardem_Vault/Recovered_Files")
+        File(docs, "Hardem_Vault")
+    }
+
+    private val outputFolder: File by lazy {
+        File(vaultFolder, "Recovered_Files")
     }
 
     private val usbPermissionAction = "com.hardem.forensics.USB_PERMISSION"
@@ -462,10 +466,14 @@ class MainActivity : AppCompatActivity() {
 
         val deviceLabel = activeDevice?.productName ?: activeDevice?.deviceName
         val countsNote = "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
+        val logSnapshot = logLines.toList()
 
         lifecycleScope.launch {
             try {
                 val summary = withContext(Dispatchers.IO) {
+                    if (!vaultFolder.exists()) {
+                        vaultFolder.mkdirs()
+                    }
                     if (!outputFolder.exists()) {
                         outputFolder.mkdirs()
                     }
@@ -475,11 +483,16 @@ class MainActivity : AppCompatActivity() {
                         writeLockActive = true,
                         operatorNote = "HARDEM_EXPORT_SEAL | $countsNote"
                     )
-                    "${seal.sessionId} | FILES=${seal.records.size} | BYTES=${seal.totalBytes}"
+                    val reportFile = DeepSectorInspector.writeInspectionReport(
+                        vaultDir = vaultFolder,
+                        recoveredDir = outputFolder,
+                        samples = logSnapshot
+                    )
+                    "${seal.sessionId} | FILES=${seal.records.size} | BYTES=${seal.totalBytes} | AUDIT=${reportFile.name}"
                 }
 
                 appendLog("SEAL :: GENERATED -> $summary")
-                Toast.makeText(this@MainActivity, "تم التصدير والختم الجنائي بنجاح", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "تم التصدير والختم والتفتيش العميق", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 appendLog("SEAL :: ERROR -> ${e.message ?: "EXPORT_FAILED"}")
                 Toast.makeText(this@MainActivity, "تعذر إتمام الختم الجنائي", Toast.LENGTH_SHORT).show()
