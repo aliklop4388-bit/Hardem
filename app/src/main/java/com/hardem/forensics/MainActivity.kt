@@ -26,10 +26,12 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.LinkedList
+import java.util.Locale
 
 /**
  * Hardem Forensic Raw-Sector Carver UI
@@ -39,6 +41,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var usbManager: UsbManager
     private var scannerEngine: UsbScannerEngine? = null
+    private var scannerJob: Job? = null
     private var activeDevice: UsbDevice? = null
 
     private lateinit var tvStatus: TextView
@@ -80,7 +83,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && device != null) {
                         activeDevice = device
-                        tvStatus.text = "USB OTG :: CONNECTED :: ${device.productName ?: "MASS_STORAGE"}\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
+                        val label = device.productName ?: device.deviceName
+                        tvStatus.text = "USB OTG :: CONNECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
                         appendLog("USB_HOST :: PERMISSION GRANTED -> ${device.deviceName}")
                         beginScanInternal(device)
                     } else {
@@ -92,6 +96,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     activeDevice = null
+                    scannerJob?.cancel()
                     scannerEngine?.stop()
                     isScanning = false
                     btnStartScan.text = "تشغيل المسح الخام ▶"
@@ -333,7 +338,8 @@ class MainActivity : AppCompatActivity() {
         val device = usbManager.deviceList.values.firstOrNull()
         if (device != null) {
             activeDevice = device
-            tvStatus.text = "USB OTG :: DETECTED :: ${device.productName ?: device.deviceName}\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
+            val label = device.productName ?: device.deviceName
+            tvStatus.text = "USB OTG :: DETECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
             appendLog("USB_HOST :: DEVICE PRESENT -> ${device.deviceName}")
         } else {
             activeDevice = null
@@ -343,6 +349,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onStartScanClicked() {
         if (isScanning) {
+            scannerJob?.cancel()
             scannerEngine?.stop()
             isScanning = false
             btnStartScan.text = "تشغيل المسح الخام ▶"
@@ -396,13 +403,14 @@ class MainActivity : AppCompatActivity() {
             onLog = { line -> runOnUiThread { appendLog(line) } },
             onProgress = { rateMb, blockSize, pct, sectorOffset ->
                 runOnUiThread {
-                    tvMetrics.text = "[ RATE: ${String.format("%.1f", rateMb)} MB/s ]  [ BLOCK: ${blockSize}B ]  [ PROGRESS: $pct% ]"
+                    val rateStr = String.format(Locale.US, "%.1f", rateMb)
+                    tvMetrics.text = "[ RATE: $rateStr MB/s ]  [ BLOCK: ${blockSize}B ]  [ PROGRESS: $pct% ]"
                     sectorMapView.updateProgress(pct, sectorOffset)
                 }
             },
             onFileCarved = { ext ->
                 runOnUiThread {
-                    when (ext.lowercase()) {
+                    when (ext.lowercase(Locale.US)) {
                         "jpg", "jpeg" -> jpgCount++
                         "png" -> pngCount++
                         "pdf" -> pdfCount++
@@ -421,7 +429,8 @@ class MainActivity : AppCompatActivity() {
             }
         )
         scannerEngine = engine
-        lifecycleScope.launch {
+        scannerJob?.cancel()
+        scannerJob = lifecycleScope.launch {
             engine.startScan()
         }
     }
@@ -432,45 +441,24 @@ class MainActivity : AppCompatActivity() {
         btnExport.text = "جاري الختم..."
 
         val deviceLabel = activeDevice?.productName ?: activeDevice?.deviceName
-        val countsMap = mapOf(
-            "JPG" to jpgCount,
-            "PNG" to pngCount,
-            "MP4" to mp4Count,
-            "PDF" to pdfCount,
-            "ZIP" to zipCount
-        )
+        val countsNote = "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
 
         lifecycleScope.launch {
             try {
-                val reportSummary = withContext(Dispatchers.IO) {
+                val summary = withContext(Dispatchers.IO) {
                     if (!outputFolder.exists()) {
                         outputFolder.mkdirs()
                     }
-                    val vaultRoot = outputFolder.parentFile ?: outputFolder
-
-                    // 1. Session Exporter (uses existing standalone module)
-                    val exporterResult = runCatching {
-                        VaultSessionExporter.exportSession(
-                            vaultDir = vaultRoot,
-                            recoveredDir = outputFolder,
-                            deviceName = deviceLabel,
-                            counts = countsMap
-                        )
-                    }.getOrNull()
-
-                    // 2. Forensic Seal + SHA-256 + Chain of Custody
                     val seal = VaultForensicSeal.generateSeal(
                         outputFolder = outputFolder,
                         deviceName = deviceLabel,
                         writeLockActive = true,
-                        operatorNote = "HARDEM_EXPORT_SEAL"
+                        operatorNote = "HARDEM_EXPORT_SEAL | $countsNote"
                     )
-
-                    val exportNote = exporterResult?.toString() ?: "MANIFEST_UPDATED"
-                    "${seal.sessionId} | FILES=${seal.records.size} | $exportNote"
+                    "${seal.sessionId} | FILES=${seal.records.size} | BYTES=${seal.totalBytes}"
                 }
 
-                appendLog("SEAL :: GENERATED -> $reportSummary")
+                appendLog("SEAL :: GENERATED -> $summary")
                 Toast.makeText(this@MainActivity, "تم التصدير والختم الجنائي بنجاح", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 appendLog("SEAL :: ERROR -> ${e.message ?: "EXPORT_FAILED"}")
@@ -497,6 +485,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        scannerJob?.cancel()
         scannerEngine?.stop()
         runCatching { unregisterReceiver(usbReceiver) }
     }
@@ -565,7 +554,7 @@ class MainActivity : AppCompatActivity() {
                     idx++
                 }
             }
-            canvas.drawText("OFFSET: 0x${currentOffset.toString(16).uppercase()}", 14f, h - 12f, textPaint)
+            canvas.drawText("OFFSET: 0x${currentOffset.toString(16).uppercase(Locale.US)}", 14f, h - 12f, textPaint)
         }
     }
 }
