@@ -8,11 +8,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-/**
- * Standalone digital-forensics seal & SHA-256 manifest generator for Hardem.
- * Computes per-file SHA-256 digests and writes a chain-of-custody record
- * alongside Recovered_Files without modifying MainActivity.kt.
- */
 object VaultForensicSeal {
 
     data class FileDigestRecord(
@@ -34,7 +29,7 @@ object VaultForensicSeal {
     fun generateSeal(
         outputFolder: File,
         deviceName: String?,
-        writeLockActive: Boolean = true,
+        writeLockActive: Boolean,
         operatorNote: String = "FIELD_CARVE_SESSION"
     ): SealResult {
         val recoveredDir = if (outputFolder.name == "Recovered_Files") {
@@ -44,15 +39,15 @@ object VaultForensicSeal {
         }
         val vaultDir = recoveredDir.parentFile ?: recoveredDir
 
-        if (!recoveredDir.exists()) {
-            recoveredDir.mkdirs()
+        if (!recoveredDir.exists() && !recoveredDir.mkdirs()) {
+            throw IllegalStateException("Failed to create recovered directory: ${recoveredDir.absolutePath}")
         }
-        if (!vaultDir.exists()) {
-            vaultDir.mkdirs()
+        if (!vaultDir.exists() && !vaultDir.mkdirs()) {
+            throw IllegalStateException("Failed to create vault directory: ${vaultDir.absolutePath}")
         }
 
         val files = recoveredDir.walkTopDown()
-            .filter { it.isFile }
+            .filter { it.isFile && it.canRead() }
             .sortedBy { it.absolutePath }
             .toList()
 
