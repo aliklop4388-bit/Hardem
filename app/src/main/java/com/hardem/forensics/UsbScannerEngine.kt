@@ -14,23 +14,37 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Hardem Forensic Raw-Sector File Carving Engine
- * Mode: STRICT READ-ONLY (Zero write commands issued to USB media)
- * Developer: Bilal Shehadeh Abu Ali
- */
 class UsbScannerEngine(
     private val usbManager: UsbManager,
     private val outputDir: File
 ) {
 
-    data class Signature(
+    class Signature(
         val ext: String,
         val label: String,
         val header: ByteArray,
         val footer: ByteArray? = null,
         val maxBytes: Int = 10 * 1024 * 1024
-    )
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Signature) return false
+            return ext == other.ext &&
+                label == other.label &&
+                maxBytes == other.maxBytes &&
+                header.contentEquals(other.header) &&
+                footer.contentEquals(other.footer)
+        }
+
+        override fun hashCode(): Int {
+            var result = ext.hashCode()
+            result = 31 * result + label.hashCode()
+            result = 31 * result + maxBytes
+            result = 31 * result + header.contentHashCode()
+            result = 31 * result + (footer?.contentHashCode() ?: 0)
+            return result
+        }
+    }
 
     data class RecoveredFile(
         val name: String,
@@ -48,6 +62,17 @@ class UsbScannerEngine(
         fun onFinished(totalFound: Int)
         fun onError(message: String)
     }
+
+    private data class ActiveCarve(
+        val sig: Signature,
+        val startSector: Long,
+        val offsetHex: String,
+        val fileName: String,
+        val outFile: File,
+        val stream: FileOutputStream,
+        var writtenBytes: Int = 0,
+        var tailMatchIdx: Int = 0
+    )
 
     private val isRunning = AtomicBoolean(false)
 
@@ -94,7 +119,10 @@ class UsbScannerEngine(
     }
 
     suspend fun startRawScan(device: UsbDevice, listener: Listener) = withContext(Dispatchers.IO) {
-        if (!outputDir.exists()) outputDir.mkdirs()
+        if (!outputDir.exists() && !outputDir.mkdirs()) {
+            listener.onError("تعذر إنشاء مجلد الإخراج: ${outputDir.absolutePath}")
+            return@withContext
+        }
 
         val targetInterface = findMassStorageInterface(device)
         if (targetInterface == null) {
@@ -114,55 +142,61 @@ class UsbScannerEngine(
             return@withContext
         }
 
-        if (!connection.claimInterface(targetInterface, true)) {
-            connection.close()
-            listener.onError("فشل حجز واجهة USB.")
-            return@withContext
-        }
-
-        isRunning.set(true)
-        var tag = 1
+        var interfaceClaimed = false
+        var activeCarve: ActiveCarve? = null
         var recoveredCount = 0
-        var consecutiveReadErrors = 0
-        var totalBytesRead = 0L
 
         try {
+            interfaceClaimed = connection.claimInterface(targetInterface, true)
+            if (!interfaceClaimed) {
+                listener.onError("فشل حجز واجهة USB.")
+                return@withContext
+            }
+
+            isRunning.set(true)
+            var tagCounter = 1
+            var consecutiveReadErrors = 0
+            var totalBytesRead = 0L
+
             listener.onLog("SYS.HARDEM :: INITIALIZING STRICT READ-ONLY LOCK...", false)
             listener.onLog(
                 "USB_EP :: IN=0x${inEp.address.toString(16)} (${inEp.maxPacketSize}B) | OUT=0x${outEp.address.toString(16)} (${outEp.maxPacketSize}B)",
                 false
             )
 
-            val capInfo = readCapacity(connection, inEp, outEp, tag++, listener)
+            val capInfo = readCapacity(connection, inEp, outEp, nextTag(tagCounter++), listener)
             if (capInfo == null) {
-                listener.onError("تعذر قراءة سعة القطاعات الخام من الفلاشة (READ_CAPACITY فشل).")
+                listener.onError("تعذر قراءة سعة القطاعات الخام من الفلاشة.")
                 return@withContext
             }
 
             val totalSectors = capInfo.first
             val sectorSize = capInfo.second
-            val totalBytes = totalSectors * sectorSize.toLong()
+            if (totalSectors <= 0L || sectorSize <= 0) {
+                listener.onError("بيانات سعة غير صالحة.")
+                return@withContext
+            }
 
+            val totalBytes = totalSectors * sectorSize.toLong()
             listener.onLog(
                 "TARGET LOCKED :: SECTORS=$totalSectors | BLOCK=${sectorSize}B | SIZE=${totalBytes / (1024 * 1024)}MB",
                 false
             )
             listener.onLog("WRITE_BLOCK: ACTIVE [0x00 WRITE COMMANDS ALLOWED]", false)
 
-            // 8 sectors (4KB) per read pass improves compatibility on strict Android OTG controllers
-            val chunkSectors = 8
-            val bufferSize = chunkSectors * sectorSize
-            val buffer = ByteArray(bufferSize)
+            val chunkSectors = 64
+            val buffer = ByteArray(chunkSectors * sectorSize)
             val startTime = System.currentTimeMillis()
             var sector = 0L
 
             while (isRunning.get() && sector < totalSectors) {
                 val count = minOf(chunkSectors.toLong(), totalSectors - sector).toInt()
+                val tag = nextTag(tagCounter++)
                 val readLen = readSectors(
                     conn = connection,
                     inEp = inEp,
                     outEp = outEp,
-                    tag = tag++,
+                    tag = tag,
                     lba = sector,
                     count = count,
                     sectorSize = sectorSize,
@@ -185,7 +219,7 @@ class UsbScannerEngine(
                     listener.onProgress(sector, totalSectors, speedMb)
 
                     if (consecutiveReadErrors >= 256 && totalBytesRead == 0L) {
-                        listener.onError("توقف القراءة: فشل متكرر في قراءة القطاعات (تحقق من كابل/محول OTG أو تغذية الفلاشة).")
+                        listener.onError("توقف القراءة: فشل متكرر في قراءة القطاعات.")
                         return@withContext
                     }
                     continue
@@ -194,21 +228,21 @@ class UsbScannerEngine(
                 consecutiveReadErrors = 0
                 totalBytesRead += readLen
 
-                val foundList = scanBufferForSignatures(
+                activeCarve = processChunk(
                     buffer = buffer,
                     validLen = readLen,
                     baseSector = sector,
                     sectorSize = sectorSize,
-                    startIndex = recoveredCount + 1,
+                    currentCarve = activeCarve,
+                    nextIndexProvider = { recoveredCount + 1 },
+                    onCarveFinished = { item ->
+                        recoveredCount++
+                        listener.onFileRecovered(item)
+                    },
                     listener = listener
                 )
 
-                for (found in foundList) {
-                    recoveredCount++
-                    listener.onFileRecovered(found)
-                }
-
-                if (foundList.isEmpty() && sector % (chunkSectors * 64L) == 0L) {
+                if (sector % (chunkSectors * 32L) == 0L) {
                     val hexAddr = "0x%08X".format(sector * sectorSize)
                     listener.onLog("$hexAddr :: RAW SCAN [OK] -> SECTOR #$sector", false)
                 }
@@ -220,71 +254,159 @@ class UsbScannerEngine(
                 listener.onProgress(sector, totalSectors, speedMb)
             }
 
+            activeCarve?.let { carve ->
+                val finished = finalizeCarve(carve)
+                recoveredCount++
+                listener.onFileRecovered(finished)
+            }
+
             listener.onLog("SCAN COMPLETE :: RECOVERED $recoveredCount ARTIFACTS.", false)
             listener.onFinished(recoveredCount)
         } catch (e: Exception) {
-            listener.onError("خطأ أثناء الفحص الخام: ${e.message}")
+            listener.onError("خطأ أثناء الفحص الخام: ${e.message ?: e.javaClass.simpleName}")
         } finally {
             isRunning.set(false)
-            connection.releaseInterface(targetInterface)
-            connection.close()
+            activeCarve?.let {
+                try {
+                    it.stream.flush()
+                    it.stream.close()
+                } catch (_: Exception) {
+                }
+            }
+            if (interfaceClaimed) {
+                try {
+                    connection.releaseInterface(targetInterface)
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                connection.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    private fun scanBufferForSignatures(
+    private fun processChunk(
         buffer: ByteArray,
         validLen: Int,
         baseSector: Long,
         sectorSize: Int,
-        startIndex: Int,
+        currentCarve: ActiveCarve?,
+        nextIndexProvider: () -> Int,
+        onCarveFinished: (RecoveredFile) -> Unit,
         listener: Listener
-    ): List<RecoveredFile> {
-        val results = mutableListOf<RecoveredFile>()
-        var i = 0
-        while (i <= validLen - 8) {
-            var matched = false
-            for (sig in signatures) {
-                val matchOffset = if (sig.ext == "mp4") i + 4 else i
-                if (matchOffset + sig.header.size <= validLen && matchesAt(buffer, matchOffset, sig.header)) {
-                    val sector = baseSector + (i / sectorSize)
-                    val offsetHex = "0x%08X".format(sector * sectorSize + (i % sectorSize))
-                    val hexHeader = sig.header.joinToString(" ") { "%02X".format(it) }
+    ): ActiveCarve? {
+        var carve = currentCarve
+        var pos = 0
 
-                    val endIdx = findEndOfFile(buffer, i, validLen, sig)
-                    val size = (endIdx - i).coerceAtLeast(512).coerceAtMost(validLen - i)
-                    val idx = startIndex + results.size
-                    val fileName = "HARDEM_%04d_S%d.%s".format(idx, sector, sig.ext)
-                    val outFile = File(outputDir, fileName)
+        while (pos < validLen) {
+            if (carve != null) {
+                val remainingCap = carve.sig.maxBytes - carve.writtenBytes
+                if (remainingCap <= 0) {
+                    onCarveFinished(finalizeCarve(carve))
+                    carve = null
+                    continue
+                }
 
-                    FileOutputStream(outFile).use { fos ->
-                        fos.write(buffer, i, size)
+                val avail = validLen - pos
+                val toWrite = minOf(avail, remainingCap)
+                val footer = carve.sig.footer
+
+                if (footer != null && footer.isNotEmpty()) {
+                    var matchedEnd = -1
+                    var idx = 0
+                    while (idx < toWrite) {
+                        val b = buffer[pos + idx]
+                        if (b == footer[carve.tailMatchIdx]) {
+                            carve.tailMatchIdx++
+                            if (carve.tailMatchIdx == footer.size) {
+                                matchedEnd = pos + idx + 1
+                                break
+                            }
+                        } else {
+                            carve.tailMatchIdx = if (b == footer[0]) 1 else 0
+                        }
+                        idx++
                     }
 
-                    listener.onLog(
-                        "$offsetHex :: $hexHeader -> [${sig.label}] CARVED // $fileName",
-                        true
-                    )
+                    if (matchedEnd != -1) {
+                        val writeLen = matchedEnd - pos
+                        carve.stream.write(buffer, pos, writeLen)
+                        carve.writtenBytes += writeLen
+                        pos = matchedEnd
+                        onCarveFinished(finalizeCarve(carve))
+                        carve = null
+                        continue
+                    }
+                }
 
-                    results.add(
-                        RecoveredFile(
-                            name = fileName,
-                            ext = sig.ext,
-                            sector = sector,
-                            offsetHex = offsetHex,
-                            sizeBytes = size.toLong(),
-                            file = outFile
-                        )
-                    )
-                    i += size
-                    matched = true
-                    break
+                carve.stream.write(buffer, pos, toWrite)
+                carve.writtenBytes += toWrite
+                pos += toWrite
+                continue
+            }
+
+            if (pos % sectorSize != 0) {
+                pos += (sectorSize - (pos % sectorSize)).coerceAtMost(validLen - pos)
+                continue
+            }
+
+            val matchedSig = findHeaderAt(buffer, pos, validLen)
+            if (matchedSig != null) {
+                val sector = baseSector + (pos / sectorSize)
+                val offsetHex = "0x%08X".format(sector * sectorSize)
+                val idx = nextIndexProvider()
+                val fileName = "HARDEM_%04d_S%d.%s".format(idx, sector, matchedSig.ext)
+                val outFile = File(outputDir, fileName)
+                val fos = FileOutputStream(outFile)
+
+                val hexHeader = matchedSig.header.joinToString(" ") { "%02X".format(it) }
+                listener.onLog("$offsetHex :: $hexHeader -> [${matchedSig.label}] CARVING // $fileName", true)
+
+                carve = ActiveCarve(
+                    sig = matchedSig,
+                    startSector = sector,
+                    offsetHex = offsetHex,
+                    fileName = fileName,
+                    outFile = outFile,
+                    stream = fos
+                )
+                continue
+            }
+
+            pos += sectorSize
+        }
+
+        return carve
+    }
+
+    private fun finalizeCarve(carve: ActiveCarve): RecoveredFile {
+        carve.stream.flush()
+        carve.stream.close()
+        val actualSize = carve.outFile.length().coerceAtLeast(carve.writtenBytes.toLong())
+        return RecoveredFile(
+            name = carve.fileName,
+            ext = carve.sig.ext,
+            sector = carve.startSector,
+            offsetHex = carve.offsetHex,
+            sizeBytes = actualSize,
+            file = carve.outFile
+        )
+    }
+
+    private fun findHeaderAt(data: ByteArray, offset: Int, validLen: Int): Signature? {
+        for (sig in signatures) {
+            if (sig.ext == "mp4") {
+                if (offset + 8 <= validLen && matchesAt(data, offset + 4, sig.header)) {
+                    return sig
+                }
+            } else {
+                if (offset + sig.header.size <= validLen && matchesAt(data, offset, sig.header)) {
+                    return sig
                 }
             }
-            if (!matched) {
-                i += 512
-            }
         }
-        return results
+        return null
     }
 
     private fun matchesAt(data: ByteArray, offset: Int, pattern: ByteArray): Boolean {
@@ -295,17 +417,9 @@ class UsbScannerEngine(
         return true
     }
 
-    private fun findEndOfFile(data: ByteArray, start: Int, validLen: Int, sig: Signature): Int {
-        val footer = sig.footer ?: return validLen
-        val limit = minOf(validLen - footer.size, start + sig.maxBytes)
-        var i = start + sig.header.size
-        while (i <= limit) {
-            if (matchesAt(data, i, footer)) {
-                return i + footer.size
-            }
-            i++
-        }
-        return validLen
+    private fun nextTag(counter: Int): Int {
+        val v = counter and 0x7FFFFFFF
+        return if (v == 0) 1 else v
     }
 
     private fun readCapacity(
@@ -316,7 +430,7 @@ class UsbScannerEngine(
         listener: Listener
     ): Pair<Long, Int>? {
         val cdb = ByteArray(10)
-        cdb[0] = 0x25 // SCSI READ CAPACITY (10)
+        cdb[0] = 0x25
         val cbw = buildCbw(tag, 8, 0x80.toByte(), 10, cdb)
         val sent = conn.bulkTransfer(outEp, cbw, cbw.size, 3000)
         if (sent < 0) {
@@ -328,8 +442,8 @@ class UsbScannerEngine(
         val read = conn.bulkTransfer(inEp, data, data.size, 3000)
         val cswOk = readAndValidateCsw(conn, inEp, tag)
 
-        if (read < 8) {
-            listener.onLog("SCSI_ERR :: READ_CAPACITY short read ($read) | CSW_OK=$cswOk", false)
+        if (read < 8 || !cswOk) {
+            listener.onLog("SCSI_ERR :: READ_CAPACITY failed (read=$read, cswOk=$cswOk)", false)
             return null
         }
         val bb = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
@@ -350,8 +464,10 @@ class UsbScannerEngine(
         listener: Listener
     ): Int {
         val byteLen = count * sectorSize
+        if (dest.size < byteLen) return -1
+
         val cdb = ByteArray(10)
-        cdb[0] = 0x28 // SCSI READ (10) — STRICTLY READ-ONLY
+        cdb[0] = 0x28
         cdb[2] = ((lba shr 24) and 0xFF).toByte()
         cdb[3] = ((lba shr 16) and 0xFF).toByte()
         cdb[4] = ((lba shr 8) and 0xFF).toByte()
@@ -369,8 +485,8 @@ class UsbScannerEngine(
         val read = conn.bulkTransfer(inEp, dest, byteLen, 8000)
         val cswOk = readAndValidateCsw(conn, inEp, tag)
 
-        if (read < 0) {
-            if (tag <= 5) listener.onLog("SCSI_ERR :: READ(10) DATA failed ($read) CSW_OK=$cswOk at LBA=$lba", false)
+        if (read < 0 || !cswOk) {
+            if (tag <= 5) listener.onLog("SCSI_ERR :: READ(10) DATA failed (read=$read, cswOk=$cswOk) at LBA=$lba", false)
             return -1
         }
         return read
@@ -387,7 +503,7 @@ class UsbScannerEngine(
         val bb = ByteBuffer.wrap(csw).order(ByteOrder.LITTLE_ENDIAN)
         val sig = bb.int
         val tag = bb.int
-        bb.int // residue
+        bb.int
         val status = bb.get().toInt() and 0xFF
         return sig == 0x53425355 && tag == expectedTag && status == 0
     }
@@ -400,11 +516,11 @@ class UsbScannerEngine(
         cdb: ByteArray
     ): ByteArray {
         val cbw = ByteBuffer.allocate(31).order(ByteOrder.LITTLE_ENDIAN)
-        cbw.putInt(0x43425355) // 'USBC' signature
+        cbw.putInt(0x43425355)
         cbw.putInt(tag)
         cbw.putInt(transferLength)
         cbw.put(flags)
-        cbw.put(0.toByte()) // LUN 0
+        cbw.put(0.toByte())
         cbw.put(cdbLength.toByte())
         cbw.put(cdb, 0, cdbLength)
         return cbw.array()
@@ -417,7 +533,7 @@ class UsbScannerEngine(
                 return intf
             }
         }
-        return if (device.interfaceCount > 0) device.getInterface(0) else null
+        return null
     }
 
     private fun findBulkEndpoints(intf: UsbInterface): Pair<UsbEndpoint?, UsbEndpoint?> {
