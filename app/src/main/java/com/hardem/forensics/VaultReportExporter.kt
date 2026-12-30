@@ -5,7 +5,8 @@ import java.io.File
 object VaultReportExporter {
 
     fun writeReport(vaultDir: File): File? {
-        if (!vaultDir.exists() || !vaultDir.isDirectory) return null
+        if (!vaultDir.exists() || !vaultDir.isDirectory || !vaultDir.canWrite()) return null
+
         val items = VaultAuditor.auditFolder(vaultDir)
         val healthyCount = items.count { it.isHealthy }
         val brokenCount = items.size - healthyCount
@@ -19,7 +20,7 @@ object VaultReportExporter {
                 appendLine("${item.fileName} | ${item.sizeBytes}B | ${item.note} | ${item.sha256}")
             }
         }
-        reportFile.writeText(content)
+        reportFile.writeText(content, Charsets.UTF_8)
         return reportFile
     }
 }
