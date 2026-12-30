@@ -22,7 +22,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -33,16 +32,13 @@ import java.io.File
 import java.util.LinkedList
 import java.util.Locale
 
-/**
- * Hardem Forensic Raw-Sector Carver UI
- * Custom Vanguard Industrial Telemetry Interface
- */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var usbManager: UsbManager
     private var scannerEngine: UsbScannerEngine? = null
     private var scannerJob: Job? = null
     private var activeDevice: UsbDevice? = null
+    private var receiverRegistered = false
 
     private lateinit var tvStatus: TextView
     private lateinit var tvMetrics: TextView
@@ -65,8 +61,8 @@ class MainActivity : AppCompatActivity() {
     private var isExporting = false
 
     private val vaultFolder: File by lazy {
-        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        File(docs, "Hardem_Vault")
+        val base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        File(base, "Hardem_Vault")
     }
 
     private val outputFolder: File by lazy {
@@ -85,7 +81,8 @@ class MainActivity : AppCompatActivity() {
                         @Suppress("DEPRECATION")
                         intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
                     }
-                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && device != null) {
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    if (granted && device != null) {
                         activeDevice = device
                         val label = device.productName ?: device.deviceName
                         tvStatus.text = "USB OTG :: CONNECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
@@ -95,17 +92,21 @@ class MainActivity : AppCompatActivity() {
                         appendLog("USB_HOST :: PERMISSION DENIED BY USER")
                     }
                 }
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    detectUsbDevice()
-                }
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> detectUsbDevice()
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    activeDevice = null
-                    scannerJob?.cancel()
-                    scannerEngine?.stop()
-                    isScanning = false
-                    btnStartScan.text = "تشغيل المسح الخام ▶"
-                    tvStatus.text = "USB OTG :: DISCONNECTED\nSTATUS: WAITING FOR TARGET MEDIA"
-                    appendLog("USB_HOST :: TARGET MEDIA REMOVED")
+                    val detached: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    }
+                    if (detached == null || activeDevice == null || detached.deviceId == activeDevice?.deviceId) {
+                        activeDevice = null
+                        stopScanInternal(
+                            "USB_HOST :: TARGET MEDIA REMOVED",
+                            "USB OTG :: DISCONNECTED\nSTATUS: WAITING FOR TARGET MEDIA"
+                        )
+                    }
                 }
             }
         }
@@ -122,6 +123,18 @@ class MainActivity : AppCompatActivity() {
         setContentView(buildForensicLayout())
         registerUsbReceiver()
         detectUsbDevice()
+    }
+
+    override fun onDestroy() {
+        stopScanInternal("USB_HOST :: ACTIVITY DESTROYED", tvStatus.text.toString())
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(usbReceiver)
+            } catch (_: Exception) {
+            }
+            receiverRegistered = false
+        }
+        super.onDestroy()
     }
 
     private fun buildForensicLayout(): View {
@@ -141,7 +154,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(14), dp(14), dp(10))
         }
 
-        // 1. HEADER WITH FINGERPRINT BACKDROP BEHIND "هاردم"
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -158,10 +170,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvFingerprintBackdrop = TextView(this).apply {
-            text = "🫆"
+            text = "FP"
             setTextColor(amberGold)
-            alpha = 0.22f
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 48f)
+            alpha = 0.16f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
             gravity = Gravity.CENTER
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -200,7 +212,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(header)
         root.addView(hairline(dividerColor))
 
-        // 2. STATUS & METRICS
         tvStatus = TextView(this).apply {
             text = "USB OTG :: SCANNING BUS...\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
             setTextColor(textTungsten)
@@ -219,7 +230,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(tvMetrics)
 
-        // 3. SECTOR TOPOGRAPHY MAP
         sectorMapView = SectorTopographyView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -239,7 +249,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(tvClusters)
         root.addView(hairline(dividerColor))
 
-        // 4. HIGH-SPEED RAW CARVING STREAM
         logScrollView = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -261,67 +270,43 @@ class MainActivity : AppCompatActivity() {
         root.addView(logScrollView)
         root.addView(hairline(dividerColor))
 
-        // 5. SHARP ARCHITECTURAL SPLIT ACTION BAR
         val btnBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(50)
-            ).apply {
-                topMargin = dp(10)
-            }
+                dp(48)
+            )
         }
 
         btnStartScan = TextView(this).apply {
             text = "تشغيل المسح الخام ▶"
-            setTextColor(Color.parseColor("#050608"))
-            setBackgroundColor(Color.parseColor("#9DA5B0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(bgObsidian)
+            setBackgroundColor(amberGold)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginEnd = dp(4)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                marginEnd = dp(8)
             }
-            setOnClickListener { onStartScanClicked() }
+            setOnClickListener { onScanButtonClicked() }
         }
 
         btnExport = TextView(this).apply {
-            text = "استخراج إلى الهاتف ↓"
-            setTextColor(Color.parseColor("#050608"))
-            setBackgroundColor(amberGold)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            text = "تصدير السجل"
+            setTextColor(textTungsten)
+            setBackgroundColor(Color.parseColor("#141920"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginStart = dp(4)
-            }
-            setOnClickListener { onExportClicked() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { exportSessionSummary() }
         }
 
         btnBar.addView(btnStartScan)
         btnBar.addView(btnExport)
         root.addView(btnBar)
 
-        // 6. FOOTER
-        val tvFooter = TextView(this).apply {
-            text = "TARGET: /Downloads/Hardem_Vault  //  SYS.HARDEM"
-            setTextColor(textMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-            typeface = Typeface.MONOSPACE
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, 0)
-        }
-        root.addView(tvFooter)
-
         return root
-    }
-
-    private fun hairline(color: Int): View = View(this).apply {
-        setBackgroundColor(color)
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(1)
-        )
     }
 
     private fun registerUsbReceiver() {
@@ -333,229 +318,219 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
-            @Suppress("DEPRECATION")
+            @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(usbReceiver, filter)
         }
+        receiverRegistered = true
     }
 
     private fun detectUsbDevice() {
         val device = usbManager.deviceList.values.firstOrNull()
-        if (device != null) {
-            activeDevice = device
-            val label = device.productName ?: device.deviceName
-            tvStatus.text = "USB OTG :: DETECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
-            appendLog("USB_HOST :: DEVICE PRESENT -> ${device.deviceName}")
-        } else {
-            activeDevice = null
+        activeDevice = device
+        if (device == null) {
             tvStatus.text = "USB OTG :: NO DEVICE\nSTATUS: WAITING FOR TARGET MEDIA"
-        }
-    }
-
-    private fun onStartScanClicked() {
-        if (isScanning) {
-            scannerJob?.cancel()
-            scannerEngine?.stop()
-            isScanning = false
-            btnStartScan.text = "تشغيل المسح الخام ▶"
-            appendLog("CARVER :: SCAN PAUSED BY OPERATOR")
             return
         }
+        val label = device.productName ?: device.deviceName
+        tvStatus.text = "USB OTG :: DETECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
+        appendLog("USB_HOST :: DEVICE FOUND -> ${device.deviceName}")
+    }
 
+    private fun onScanButtonClicked() {
+        if (isScanning) {
+            stopScanInternal("SCAN :: ABORTED BY OPERATOR", tvStatus.text.toString())
+            return
+        }
         val device = activeDevice ?: usbManager.deviceList.values.firstOrNull()
         if (device == null) {
-            appendLog("USB_HOST :: NO USB MASS STORAGE DEVICE DETECTED")
-            Toast.makeText(this, "صل فلاشة USB عبر OTG أولاً", Toast.LENGTH_SHORT).show()
+            appendLog("USB_HOST :: NO USB DEVICE ATTACHED")
             return
         }
         activeDevice = device
-
         if (usbManager.hasPermission(device)) {
             beginScanInternal(device)
         } else {
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
+            val intent = Intent(usbPermissionAction).apply {
+                setPackage(packageName)
+                putExtra(UsbManager.EXTRA_DEVICE, device)
             }
-            val intent = Intent(usbPermissionAction).setPackage(packageName)
-            val pi = PendingIntent.getBroadcast(this, 0, intent, flags)
-            usbManager.requestPermission(device, pi)
-            appendLog("USB_HOST :: REQUESTING OTG PERMISSION...")
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pendingIntent = PendingIntent.getBroadcast(this, 0, intent, flags)
+            usbManager.requestPermission(device, pendingIntent)
+            appendLog("USB_HOST :: REQUESTING PERMISSION -> ${device.deviceName}")
         }
     }
 
     private fun beginScanInternal(device: UsbDevice) {
-        if (!outputFolder.exists()) {
-            outputFolder.mkdirs()
-        }
+        if (isScanning) return
         jpgCount = 0
         pngCount = 0
         pdfCount = 0
         mp4Count = 0
         zipCount = 0
-        updateClusterCounters()
+        updateClustersText()
+        sectorMapView.reset()
 
+        val engine = UsbScannerEngine(usbManager, outputFolder)
+        scannerEngine = engine
         isScanning = true
         btnStartScan.text = "إيقاف المسح ■"
-        appendLog("CARVER :: STARTING RAW SECTOR SCAN -> ${outputFolder.absolutePath}")
 
-        val engine = UsbScannerEngine(
-            usbManager = usbManager,
-            outputDir = outputFolder
-        )
-        scannerEngine = engine
-
-        val listener = object : UsbScannerEngine.Listener {
-            override fun onLog(line: String, isMatch: Boolean) {
-                runOnUiThread { appendLog(line) }
-            }
-
-            override fun onProgress(scannedSectors: Long, totalSectors: Long, speedMbPerSec: Double) {
-                runOnUiThread {
-                    val pct = if (totalSectors > 0L) {
-                        ((scannedSectors * 100L) / totalSectors).toInt().coerceIn(0, 100)
-                    } else {
-                        0
-                    }
-                    val rateStr = String.format(Locale.US, "%.1f", speedMbPerSec)
-                    tvMetrics.text = "[ RATE: $rateStr MB/s ]  [ BLOCK: 512B ]  [ PROGRESS: $pct% ]"
-                    sectorMapView.updateProgress(pct, scannedSectors * 512L)
-                }
-            }
-
-            override fun onFileRecovered(item: UsbScannerEngine.RecoveredFile) {
-                runOnUiThread {
-                    when (item.ext.lowercase(Locale.US)) {
-                        "jpg", "jpeg" -> jpgCount++
-                        "png" -> pngCount++
-                        "pdf" -> pdfCount++
-                        "mp4" -> mp4Count++
-                        "zip" -> zipCount++
-                    }
-                    updateClusterCounters()
-                }
-            }
-
-            override fun onFinished(totalFound: Int) {
-                runOnUiThread {
-                    isScanning = false
-                    btnStartScan.text = "تشغيل المسح الخام ▶"
-                    appendLog("CARVER :: COMPLETE -> TOTAL=$totalFound")
-                }
-            }
-
-            override fun onError(message: String) {
-                runOnUiThread {
-                    isScanning = false
-                    btnStartScan.text = "تشغيل المسح الخام ▶"
-                    appendLog("CARVER :: ERROR -> $message")
-                }
-            }
-        }
-
-        scannerJob?.cancel()
         scannerJob = lifecycleScope.launch {
-            engine.startRawScan(device, listener)
+            try {
+                engine.startRawScan(device, object : UsbScannerEngine.Listener {
+                    override fun onLog(line: String, isMatch: Boolean) {
+                        runOnUiThread { appendLog(line) }
+                    }
+
+                    override fun onProgress(scannedSectors: Long, totalSectors: Long, speedMbPerSec: Double) {
+                        val pct = if (totalSectors > 0L) ((scannedSectors * 100L) / totalSectors).toInt().coerceIn(0, 100) else 0
+                        val ratio = if (totalSectors > 0L) scannedSectors.toFloat() / totalSectors.toFloat() else 0f
+                        runOnUiThread {
+                            tvMetrics.text = String.format(
+                                Locale.US,
+                                "[ RATE: %.1f MB/s ]  [ BLOCK: 512B ]  [ PROGRESS: %d%% ]",
+                                speedMbPerSec,
+                                pct
+                            )
+                            sectorMapView.updateProgress(ratio, false)
+                        }
+                    }
+
+                    override fun onFileRecovered(item: UsbScannerEngine.RecoveredFile) {
+                        runOnUiThread {
+                            when (item.ext.lowercase(Locale.US)) {
+                                "jpg", "jpeg" -> jpgCount++
+                                "png" -> pngCount++
+                                "pdf" -> pdfCount++
+                                "mp4" -> mp4Count++
+                                "zip" -> zipCount++
+                            }
+                            updateClustersText()
+                            sectorMapView.updateProgress(sectorMapView.progressFraction, true)
+                        }
+                    }
+
+                    override fun onFinished(totalFound: Int) {
+                        runOnUiThread {
+                            isScanning = false
+                            scannerEngine = null
+                            btnStartScan.text = "تشغيل المسح الخام ▶"
+                            appendLog("SCAN :: FINISHED (TOTAL=$totalFound)")
+                        }
+                    }
+
+                    override fun onError(message: String) {
+                        runOnUiThread {
+                            isScanning = false
+                            scannerEngine = null
+                            btnStartScan.text = "تشغيل المسح الخام ▶"
+                            appendLog("ERR :: $message")
+                        }
+                    }
+                })
+            } finally {
+                if (scannerEngine === engine) {
+                    scannerEngine = null
+                }
+                isScanning = false
+                btnStartScan.text = "تشغيل المسح الخام ▶"
+            }
         }
     }
 
-    private fun onExportClicked() {
+    private fun stopScanInternal(logMsg: String, statusText: String) {
+        scannerJob?.cancel()
+        scannerJob = null
+        scannerEngine?.stop()
+        scannerEngine = null
+        isScanning = false
+        btnStartScan.text = "تشغيل المسح الخام ▶"
+        tvStatus.text = statusText
+        appendLog(logMsg)
+    }
+
+    private fun exportSessionSummary() {
         if (isExporting) return
         isExporting = true
-        btnExport.text = "جاري الختم..."
-
-        val deviceLabel = activeDevice?.productName ?: activeDevice?.deviceName
-        val countsNote = "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
-        val logSnapshot = logLines.toList()
+        val snapshotLogs = logLines.toList()
+        val snapshotCounts = "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
+        val vaultDir = vaultFolder
+        val outPath = outputFolder.absolutePath
 
         lifecycleScope.launch {
             try {
-                val summary = withContext(Dispatchers.IO) {
-                    if (!vaultFolder.exists()) {
-                        vaultFolder.mkdirs()
+                val reportPath = withContext(Dispatchers.IO) {
+                    if (!vaultDir.exists() && !vaultDir.mkdirs()) {
+                        throw IllegalStateException("FAILED_MKDIR")
                     }
-                    if (!outputFolder.exists()) {
-                        outputFolder.mkdirs()
+                    val report = File(vaultDir, "session_summary.txt")
+                    val content = buildString {
+                        appendLine("HARDEM FORENSIC SESSION SUMMARY")
+                        appendLine("OUTPUT_DIR: $outPath")
+                        appendLine("COUNTS: $snapshotCounts")
+                        appendLine("--- LOGS ---")
+                        snapshotLogs.forEach { appendLine(it) }
                     }
-                    val seal = VaultForensicSeal.generateSeal(
-                        outputFolder = outputFolder,
-                        deviceName = deviceLabel,
-                        writeLockActive = true,
-                        operatorNote = "HARDEM_EXPORT_SEAL | $countsNote"
-                    )
-                    val reportFile = DeepSectorInspector.writeInspectionReport(
-                        vaultDir = vaultFolder,
-                        recoveredDir = outputFolder,
-                        samples = logSnapshot
-                    )
-                    "${seal.sessionId} | FILES=${seal.records.size} | BYTES=${seal.totalBytes} | AUDIT=${reportFile.name}"
+                    report.writeText(content)
+                    report.absolutePath
                 }
-
-                appendLog("SEAL :: GENERATED -> $summary")
-                Toast.makeText(this@MainActivity, "تم التصدير والختم والتفتيش العميق", Toast.LENGTH_SHORT).show()
+                appendLog("EXPORT :: SAVED -> $reportPath")
             } catch (e: Exception) {
-                appendLog("SEAL :: ERROR -> ${e.message ?: "EXPORT_FAILED"}")
-                Toast.makeText(this@MainActivity, "تعذر إتمام الختم الجنائي", Toast.LENGTH_SHORT).show()
+                appendLog("EXPORT_ERR :: ${e.message ?: e.javaClass.simpleName}")
             } finally {
                 isExporting = false
-                btnExport.text = "استخراج إلى الهاتف ↓"
             }
         }
     }
 
-    private fun updateClusterCounters() {
+    private fun updateClustersText() {
         tvClusters.text = "[ JPG: $jpgCount ]  [ PNG: $pngCount ]  [ MP4: $mp4Count ]  [ PDF: $pdfCount ]  [ ZIP: $zipCount ]"
     }
 
     private fun appendLog(line: String) {
-        if (logLines.size >= maxLogLines) {
-            logLines.removeFirst()
-        }
+        if (logLines.size >= maxLogLines) logLines.removeFirst()
         logLines.addLast(line)
         tvLogStream.text = logLines.joinToString("\n") + "\n"
         logScrollView.post { logScrollView.fullScroll(View.FOCUS_DOWN) }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        scannerJob?.cancel()
-        scannerEngine?.stop()
-        runCatching { unregisterReceiver(usbReceiver) }
+    private fun hairline(color: Int): View = View(this).apply {
+        setBackgroundColor(color)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
     }
 
     private fun dp(value: Int): Int =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            resources.displayMetrics
-        ).toInt()
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     private class SectorTopographyView(context: Context) : View(context) {
-        private var progressPct = 0
-        private var currentOffset: Long = 0L
+        var progressFraction: Float = 0f
+            private set
+        private var lastHit: Boolean = false
 
-        private val bgPaint = Paint().apply {
-            color = Color.parseColor("#0A0D12")
-            style = Paint.Style.FILL
-        }
-        private val gridPaint = Paint().apply {
-            color = Color.parseColor("#1B222C")
-            strokeWidth = 2f
+        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#1D232C")
+            strokeWidth = 1.5f
             style = Paint.Style.STROKE
         }
-        private val activePaint = Paint().apply {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#33E5A93C")
+            style = Paint.Style.FILL
+        }
+        private val hitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E5A93C")
             style = Paint.Style.FILL
         }
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#7D8794")
-            textSize = 26f
-            typeface = Typeface.MONOSPACE
+
+        fun updateProgress(fraction: Float, hit: Boolean) {
+            progressFraction = fraction.coerceIn(0f, 1f)
+            lastHit = hit
+            invalidate()
         }
 
-        fun updateProgress(pct: Int, offset: Long) {
-            progressPct = pct.coerceIn(0, 100)
-            currentOffset = offset
+        fun reset() {
+            progressFraction = 0f
+            lastHit = false
             invalidate()
         }
 
@@ -563,31 +538,21 @@ class MainActivity : AppCompatActivity() {
             super.onDraw(canvas)
             val w = width.toFloat()
             val h = height.toFloat()
-            canvas.drawRect(0f, 0f, w, h, bgPaint)
+            if (w <= 0f || h <= 0f) return
 
+            canvas.drawRect(0f, 0f, w, h, gridPaint)
             val cols = 16
             val rows = 6
             val cellW = w / cols
             val cellH = h / rows
-            val totalCells = cols * rows
-            val litCells = ((progressPct / 100f) * totalCells).toInt()
+            for (c in 1 until cols) canvas.drawLine(c * cellW, 0f, c * cellW, h, gridPaint)
+            for (r in 1 until rows) canvas.drawLine(0f, r * cellH, w, r * cellH, gridPaint)
 
-            var idx = 0
-            for (r in 0 until rows) {
-                for (c in 0 until cols) {
-                    val left = c * cellW + 3f
-                    val top = r * cellH + 3f
-                    val right = (c + 1) * cellW - 3f
-                    val bottom = (r + 1) * cellH - 3f
-                    if (idx < litCells) {
-                        canvas.drawRect(left, top, right, bottom, activePaint)
-                    } else {
-                        canvas.drawRect(left, top, right, bottom, gridPaint)
-                    }
-                    idx++
-                }
+            val scannedW = w * progressFraction
+            canvas.drawRect(0f, 0f, scannedW, h, fillPaint)
+            if (lastHit && scannedW > 6f) {
+                canvas.drawRect((scannedW - 8f).coerceAtLeast(0f), 0f, scannedW, h, hitPaint)
             }
-            canvas.drawText("OFFSET: 0x${currentOffset.toString(16).uppercase(Locale.US)}", 14f, h - 12f, textPaint)
         }
     }
 }
