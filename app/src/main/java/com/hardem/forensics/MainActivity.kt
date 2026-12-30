@@ -472,10 +472,18 @@ class MainActivity : AppCompatActivity() {
                         appendLine("--- LOGS ---")
                         snapshotLogs.forEach { appendLine(it) }
                     }
-                    report.writeText(content)
+                    report.writeText(content, Charsets.UTF_8)
                     report.absolutePath
                 }
                 appendLog("EXPORT :: SAVED -> $reportPath")
+
+                VaultAuditBridge.runAuditIfEnabledAsync(
+                    scope = lifecycleScope,
+                    context = this@MainActivity,
+                    outputFolder = vaultDir
+                ) { auditResult ->
+                    appendLog("AUDIT :: ${auditResult.message}")
+                }
             } catch (e: Exception) {
                 appendLog("EXPORT_ERR :: ${e.message ?: e.javaClass.simpleName}")
             } finally {
