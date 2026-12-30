@@ -35,11 +35,14 @@ object VaultSessionExporter {
         }
         val vaultDir = recoveredDir.parentFile ?: recoveredDir
 
-        if (!recoveredDir.exists()) {
-            recoveredDir.mkdirs()
+        if (!recoveredDir.exists() && !recoveredDir.mkdirs()) {
+            throw IllegalStateException("Failed to create recovered directory: ${recoveredDir.absolutePath}")
+        }
+        if (!vaultDir.exists() && !vaultDir.mkdirs()) {
+            throw IllegalStateException("Failed to create vault directory: ${vaultDir.absolutePath}")
         }
 
-        val files = recoveredDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val files = recoveredDir.listFiles()?.filter { it.isFile && it.canRead() }.orEmpty()
         val fileCount = files.size
         val totalBytes = files.sumOf { it.length() }
 
