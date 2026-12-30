@@ -9,13 +9,32 @@ import java.io.File
 
 object VaultAuditBridge {
 
+    private const val PREFS_NAME = "hardem_vault_audit_prefs"
+    private const val KEY_AUDIT_ENABLED = "audit_enabled"
+
+    data class AuditExecutionResult(
+        val executed: Boolean,
+        val reportFile: File?,
+        val message: String
+    )
+
+    fun isAuditEnabled(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_AUDIT_ENABLED, true)
+    }
+
+    fun setAuditState(context: Context, enabled: Boolean) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_AUDIT_ENABLED, enabled).apply()
+    }
+
     fun currentLabel(context: Context): String {
-        return VaultAuditPreference.getStateLabel(context)
+        return if (isAuditEnabled(context)) "مفعل" else "متوقف"
     }
 
     fun toggleAuditState(context: Context): String {
-        val nextEnabled = !VaultAuditPreference.isAuditEnabled(context)
-        VaultAuditPreference.setAuditState(context, nextEnabled)
+        val nextEnabled = !isAuditEnabled(context)
+        setAuditState(context, nextEnabled)
         return if (nextEnabled) "تفعيل" else "إيقاف"
     }
 
@@ -23,10 +42,45 @@ object VaultAuditBridge {
         scope: CoroutineScope,
         context: Context,
         outputFolder: File,
-        onFinished: (VaultAuditPreference.ExecutionResult) -> Unit
+        onFinished: (AuditExecutionResult) -> Unit
     ) {
+        val appContext = context.applicationContext
+        val enabled = isAuditEnabled(appContext)
+        if (!enabled) {
+            onFinished(
+                AuditExecutionResult(
+                    executed = false,
+                    reportFile = null,
+                    message = "Audit skipped: disabled in preferences"
+                )
+            )
+            return
+        }
+
         scope.launch(Dispatchers.IO) {
-            val result = VaultAuditPreference.runIfEnabled(context, outputFolder)
+            val result = try {
+                val reportFile = VaultReportExporter.writeReport(outputFolder)
+                if (reportFile != null) {
+                    AuditExecutionResult(
+                        executed = true,
+                        reportFile = reportFile,
+                        message = "Audit report written: ${reportFile.absolutePath}"
+                    )
+                } else {
+                    AuditExecutionResult(
+                        executed = false,
+                        reportFile = null,
+                        message = "Audit failed: vault directory not writable or missing"
+                    )
+                }
+            } catch (e: Exception) {
+                AuditExecutionResult(
+                    executed = false,
+                    reportFile = null,
+                    message = "Audit error: ${e.message ?: "unknown"}"
+                )
+            }
+
             withContext(Dispatchers.Main) {
                 onFinished(result)
             }
