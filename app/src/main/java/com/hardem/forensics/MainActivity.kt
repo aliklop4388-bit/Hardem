@@ -2,6 +2,7 @@ package com.hardem.forensics
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -15,6 +16,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -25,7 +27,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -66,7 +67,6 @@ class MainActivity : AppCompatActivity() {
     private var isExporting = false
 
     private var lastSafSummary: LocalFolderScanner.ScanSummary? = null
-    private var pendingExportVaultDir: File? = null
 
     private val prefs by lazy {
         getSharedPreferences("hardem_saf_prefs", Context.MODE_PRIVATE)
@@ -79,27 +79,17 @@ class MainActivity : AppCompatActivity() {
             appendLog("SAF :: FOLDER SELECTION CANCELLED")
             return@registerForActivityResult
         }
-        persistTreePermission(treeUri)
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        try {
+            contentResolver.takePersistableUriPermission(treeUri, flags)
+        } catch (_: SecurityException) {
+            try {
+                contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+        }
         prefs.edit().putString("last_tree_uri", treeUri.toString()).apply()
         runSafScan(treeUri)
-    }
-
-    private val safExportFolderPicker = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri: Uri? ->
-        val vaultDir = pendingExportVaultDir
-        pendingExportVaultDir = null
-        if (treeUri == null) {
-            appendLog("SAF_EXPORT :: PUBLIC FOLDER SELECTION CANCELLED")
-            return@registerForActivityResult
-        }
-        if (vaultDir == null) {
-            appendLog("SAF_EXPORT_ERR :: MISSING VAULT DIR")
-            return@registerForActivityResult
-        }
-        persistTreePermission(treeUri)
-        prefs.edit().putString("export_tree_uri", treeUri.toString()).apply()
-        copyReportsToSafTree(treeUri, vaultDir)
     }
 
     private val vaultFolder: File by lazy {
@@ -365,24 +355,6 @@ class MainActivity : AppCompatActivity() {
         return root
     }
 
-    private fun persistTreePermission(treeUri: Uri) {
-        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        try {
-            contentResolver.takePersistableUriPermission(treeUri, flags)
-        } catch (_: SecurityException) {
-            try {
-                contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun hasPersistedWritePermission(treeUri: Uri): Boolean {
-        return contentResolver.persistedUriPermissions.any { perm ->
-            perm.uri == treeUri && perm.isReadPermission && perm.isWritePermission
-        }
-    }
-
     private fun launchSafFolderPicker() {
         if (isSafScanning) {
             appendLog("SAF :: SCAN ALREADY IN PROGRESS")
@@ -623,7 +595,7 @@ class MainActivity : AppCompatActivity() {
                     outputFolder = vaultDir
                 ) { auditResult ->
                     appendLog("AUDIT :: ${auditResult.message}")
-                    mirrorReportsToPublicSaf(vaultDir)
+                    saveReportsToDownloads(vaultDir)
                 }
             } catch (e: Exception) {
                 appendLog("EXPORT_ERR :: ${e.message ?: e.javaClass.simpleName}")
@@ -633,56 +605,85 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun mirrorReportsToPublicSaf(vaultDir: File) {
-        val savedExportUri = prefs.getString("export_tree_uri", null)?.let { Uri.parse(it) }
-        if (savedExportUri != null && hasPersistedWritePermission(savedExportUri)) {
-            copyReportsToSafTree(savedExportUri, vaultDir)
-        } else {
-            pendingExportVaultDir = vaultDir
-            appendLog("SAF_EXPORT :: SELECT PUBLIC FOLDER (e.g. Download/Hardem_Exports)")
-            safExportFolderPicker.launch(savedExportUri)
-        }
-    }
-
-    private fun copyReportsToSafTree(treeUri: Uri, vaultDir: File) {
+    private fun saveReportsToDownloads(vaultDir: File) {
         val targets = listOf("session_summary.txt", "audit_report.txt")
         lifecycleScope.launch {
             try {
-                val copiedNames = withContext(Dispatchers.IO) {
-                    val rootDoc = DocumentFile.fromTreeUri(this@MainActivity, treeUri)
-                        ?: throw IllegalStateException("INVALID_SAF_TREE")
-                    val exportDir = rootDoc.findFile("Hardem_Exports")
-                        ?: rootDoc.createDirectory("Hardem_Exports")
-                        ?: throw IllegalStateException("FAILED_CREATE_EXPORT_DIR")
+                val saved = withContext(Dispatchers.IO) {
+                    val result = mutableListOf<String>()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val resolver = contentResolver
+                        for (name in targets) {
+                            val src = File(vaultDir, name)
+                            if (!src.exists()) continue
 
-                    val results = mutableListOf<String>()
-                    for (name in targets) {
-                        val srcFile = File(vaultDir, name)
-                        if (!srcFile.exists()) continue
-
-                        val existing = exportDir.findFile(name)
-                        val destDoc = existing ?: exportDir.createFile("text/plain", name)
-                            ?: throw IllegalStateException("FAILED_CREATE_$name")
-
-                        val outUri = destDoc.uri
-                        contentResolver.openOutputStream(outUri, "wt")?.use { out ->
-                            srcFile.inputStream().use { input ->
-                                input.copyTo(out)
+                            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/Hardem_Exports"
+                            val selection = "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?"
+                            val args = arrayOf(name, "$relPath/")
+                            resolver.query(
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                arrayOf(MediaStore.Downloads._ID),
+                                selection,
+                                args,
+                                null
+                            )?.use { cursor ->
+                                while (cursor.moveToNext()) {
+                                    val id = cursor.getLong(0)
+                                    val existingUri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id.toString())
+                                    resolver.delete(existingUri, null, null)
+                                }
                             }
-                            out.flush()
-                        } ?: throw IllegalStateException("OPEN_STREAM_FAILED_$name")
-                        results.add(name)
+
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                                put(MediaStore.Downloads.IS_PENDING, 1)
+                            }
+                            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                ?: throw IllegalStateException("MEDIASTORE_INSERT_FAILED_$name")
+                            try {
+                                resolver.openOutputStream(uri, "wt")?.use { out ->
+                                    src.inputStream().use { it.copyTo(out) }
+                                    out.flush()
+                                } ?: throw IllegalStateException("OPEN_STREAM_FAILED_$name")
+
+                                val done = ContentValues().apply {
+                                    put(MediaStore.Downloads.IS_PENDING, 0)
+                                }
+                                resolver.update(uri, done, null, null)
+                                result.add(name)
+                            } catch (e: Exception) {
+                                resolver.delete(uri, null, null)
+                                throw e
+                            }
+                        }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val downloadsDir = File(
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                            "Hardem_Exports"
+                        )
+                        if (!downloadsDir.exists() && !downloadsDir.mkdirs()) {
+                            throw IllegalStateException("FAILED_MKDIR_DOWNLOADS")
+                        }
+                        for (name in targets) {
+                            val src = File(vaultDir, name)
+                            if (!src.exists()) continue
+                            val dest = File(downloadsDir, name)
+                            src.copyTo(dest, overwrite = true)
+                            result.add(name)
+                        }
                     }
-                    results
+                    result
                 }
-                if (copiedNames.isEmpty()) {
-                    appendLog("SAF_EXPORT :: NO REPORT FILES FOUND TO COPY")
+                if (saved.isEmpty()) {
+                    appendLog("DL_EXPORT :: NO REPORT FILES FOUND")
                 } else {
-                    appendLog("SAF_EXPORT :: MIRRORED -> Hardem_Exports/${copiedNames.joinToString(", ")}")
+                    appendLog("DL_EXPORT :: SAVED -> Download/Hardem_Exports/${saved.joinToString(", ")}")
                 }
             } catch (e: Exception) {
-                prefs.edit().remove("export_tree_uri").apply()
-                appendLog("SAF_EXPORT_ERR :: ${e.message ?: e.javaClass.simpleName}")
+                appendLog("DL_EXPORT_ERR :: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
