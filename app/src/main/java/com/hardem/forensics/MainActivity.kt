@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -22,6 +23,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logScrollView: ScrollView
     private lateinit var sectorMapView: SectorTopographyView
     private lateinit var btnStartScan: TextView
+    private lateinit var btnSafScan: TextView
     private lateinit var btnExport: TextView
 
     private val logLines = LinkedList<String>()
@@ -58,7 +61,34 @@ class MainActivity : AppCompatActivity() {
     private var mp4Count = 0
     private var zipCount = 0
     private var isScanning = false
+    private var isSafScanning = false
     private var isExporting = false
+
+    private var lastSafSummary: LocalFolderScanner.ScanSummary? = null
+
+    private val prefs by lazy {
+        getSharedPreferences("hardem_saf_prefs", Context.MODE_PRIVATE)
+    }
+
+    private val safFolderPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri == null) {
+            appendLog("SAF :: FOLDER SELECTION CANCELLED")
+            return@registerForActivityResult
+        }
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        try {
+            contentResolver.takePersistableUriPermission(treeUri, flags)
+        } catch (_: SecurityException) {
+            try {
+                contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+        }
+        prefs.edit().putString("last_tree_uri", treeUri.toString()).apply()
+        runSafScan(treeUri)
+    }
 
     private val vaultFolder: File by lazy {
         val base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
@@ -259,7 +289,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         tvLogStream = TextView(this).apply {
-            text = "0x00000000 :: SYS.HARDEM READY // AWAITING USB OTG TRIGGER...\n"
+            text = "0x00000000 :: SYS.HARDEM READY // USB OTG & SAF CHAIN ENABLED...\n"
             setTextColor(Color.parseColor("#B6C0CC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
@@ -279,23 +309,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnStartScan = TextView(this).apply {
-            text = "تشغيل المسح الخام ▶"
+            text = "المسح الخام ▶"
             setTextColor(bgObsidian)
             setBackgroundColor(amberGold)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
             setOnClickListener { onScanButtonClicked() }
+        }
+
+        btnSafScan = TextView(this).apply {
+            text = "فحص SAF"
+            setTextColor(amberGold)
+            setBackgroundColor(Color.parseColor("#1D1911"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { launchSafFolderPicker() }
         }
 
         btnExport = TextView(this).apply {
             text = "تصدير السجل"
             setTextColor(textTungsten)
             setBackgroundColor(Color.parseColor("#141920"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
@@ -303,10 +346,62 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnBar.addView(btnStartScan)
+        btnBar.addView(btnSafScan)
         btnBar.addView(btnExport)
         root.addView(btnBar)
 
         return root
+    }
+
+    private fun launchSafFolderPicker() {
+        if (isSafScanning) {
+            appendLog("SAF :: SCAN ALREADY IN PROGRESS")
+            return
+        }
+        val savedUri = prefs.getString("last_tree_uri", null)?.let { Uri.parse(it) }
+        safFolderPicker.launch(savedUri)
+    }
+
+    private fun runSafScan(treeUri: Uri) {
+        isSafScanning = true
+        btnSafScan.text = "جاري الفحص..."
+        jpgCount = 0
+        pngCount = 0
+        pdfCount = 0
+        mp4Count = 0
+        zipCount = 0
+        updateClustersText()
+        sectorMapView.reset()
+        appendLog("SAF :: SCAN STARTED -> $treeUri")
+
+        LocalFolderScanner.scanTreeAsync(
+            scope = lifecycleScope,
+            context = this,
+            treeUri = treeUri
+        ) { result ->
+            isSafScanning = false
+            btnSafScan.text = "فحص SAF"
+            result.onSuccess { summary ->
+                lastSafSummary = summary
+                summary.artifacts.forEach { item ->
+                    val ext = item.relativePath.substringAfterLast('.', "").lowercase(Locale.US)
+                    when (ext) {
+                        "jpg", "jpeg" -> jpgCount++
+                        "png" -> pngCount++
+                        "pdf" -> pdfCount++
+                        "mp4" -> mp4Count++
+                        "zip" -> zipCount++
+                    }
+                }
+                updateClustersText()
+                sectorMapView.updateProgress(1f, summary.fileCount > 0)
+                tvMetrics.text = "[ SAF FILES: ${summary.fileCount} ]  [ SKIP: ${summary.skippedCount} ]  [ CHAIN: OK ]"
+                tvStatus.text = "SAF :: VERIFIED (${summary.fileCount} FILES, ${summary.totalBytes} B)\nCHAIN_SHA256: ${summary.chainDigestSha256.take(16)}..."
+                appendLog("SAF :: FILES=${summary.fileCount} SKIP=${summary.skippedCount} CHAIN=${summary.chainDigestSha256}")
+            }.onFailure { err ->
+                appendLog("SAF_ERR :: ${err.message ?: err.javaClass.simpleName}")
+            }
+        }
     }
 
     private fun registerUsbReceiver() {
@@ -374,7 +469,7 @@ class MainActivity : AppCompatActivity() {
         val engine = UsbScannerEngine(usbManager, outputFolder)
         scannerEngine = engine
         isScanning = true
-        btnStartScan.text = "إيقاف المسح ■"
+        btnStartScan.text = "إيقاف ■"
 
         scannerJob = lifecycleScope.launch {
             try {
@@ -415,7 +510,7 @@ class MainActivity : AppCompatActivity() {
                         runOnUiThread {
                             isScanning = false
                             scannerEngine = null
-                            btnStartScan.text = "تشغيل المسح الخام ▶"
+                            btnStartScan.text = "المسح الخام ▶"
                             appendLog("SCAN :: FINISHED (TOTAL=$totalFound)")
                         }
                     }
@@ -424,7 +519,7 @@ class MainActivity : AppCompatActivity() {
                         runOnUiThread {
                             isScanning = false
                             scannerEngine = null
-                            btnStartScan.text = "تشغيل المسح الخام ▶"
+                            btnStartScan.text = "المسح الخام ▶"
                             appendLog("ERR :: $message")
                         }
                     }
@@ -434,7 +529,7 @@ class MainActivity : AppCompatActivity() {
                     scannerEngine = null
                 }
                 isScanning = false
-                btnStartScan.text = "تشغيل المسح الخام ▶"
+                btnStartScan.text = "المسح الخام ▶"
             }
         }
     }
@@ -445,7 +540,7 @@ class MainActivity : AppCompatActivity() {
         scannerEngine?.stop()
         scannerEngine = null
         isScanning = false
-        btnStartScan.text = "تشغيل المسح الخام ▶"
+        btnStartScan.text = "المسح الخام ▶"
         tvStatus.text = statusText
         appendLog(logMsg)
     }
@@ -455,6 +550,7 @@ class MainActivity : AppCompatActivity() {
         isExporting = true
         val snapshotLogs = logLines.toList()
         val snapshotCounts = "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
+        val snapshotSaf = lastSafSummary
         val vaultDir = vaultFolder
         val outPath = outputFolder.absolutePath
 
@@ -469,6 +565,20 @@ class MainActivity : AppCompatActivity() {
                         appendLine("HARDEM FORENSIC SESSION SUMMARY")
                         appendLine("OUTPUT_DIR: $outPath")
                         appendLine("COUNTS: $snapshotCounts")
+                        if (snapshotSaf != null) {
+                            appendLine("SAF_TREE: ${snapshotSaf.treeUri}")
+                            appendLine("SAF_FILES: ${snapshotSaf.fileCount}")
+                            appendLine("SAF_SKIPPED: ${snapshotSaf.skippedCount}")
+                            appendLine("SAF_TOTAL_BYTES: ${snapshotSaf.totalBytes}")
+                            appendLine("SAF_CHAIN_SHA256: ${snapshotSaf.chainDigestSha256}")
+                            snapshotSaf.limitations.forEach { appendLine("SAF_LIMITATION: $it") }
+                            appendLine("--- SAF ARTIFACTS ---")
+                            snapshotSaf.artifacts.forEach { item ->
+                                appendLine("${item.relativePath} | ${item.sizeBytes}B | ${item.sha256}")
+                            }
+                        } else {
+                            appendLine("SAF_CHAIN_SHA256: NONE")
+                        }
                         appendLine("--- LOGS ---")
                         snapshotLogs.forEach { appendLine(it) }
                     }
