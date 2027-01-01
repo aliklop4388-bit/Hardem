@@ -8,17 +8,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
+import java.util.Locale
 
 object LocalFolderScanner {
 
-    private const val BUFFER_SIZE = 64 * 1024
-
-    data class ScannedArtifact(
+    data class ArtifactEntry(
         val relativePath: String,
-        val mimeType: String?,
         val sizeBytes: Long,
-        val lastModifiedEpochMs: Long,
-        val sha256: String
+        val sha256: String,
+        val category: String = "OTHER",
+        val isZeroByte: Boolean = false,
+        val isDuplicate: Boolean = false
+    )
+
+    data class CategoryStats(
+        val count: Int,
+        val bytes: Long
     )
 
     data class ScanSummary(
@@ -26,10 +31,16 @@ object LocalFolderScanner {
         val fileCount: Int,
         val skippedCount: Int,
         val totalBytes: Long,
-        val artifacts: List<ScannedArtifact>,
+        val zeroByteCount: Int,
+        val duplicateCount: Int,
         val chainDigestSha256: String,
+        val categoryStats: Map<String, CategoryStats>,
+        val artifacts: List<ArtifactEntry>,
         val limitations: List<String>
     )
+
+    private const val EMPTY_SHA256 =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
     fun scanTreeAsync(
         scope: CoroutineScope,
@@ -38,100 +49,195 @@ object LocalFolderScanner {
         onComplete: (Result<ScanSummary>) -> Unit
     ) {
         val appContext = context.applicationContext
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
             val result = runCatching {
-                val root = DocumentFile.fromTreeUri(appContext, treeUri)
-                    ?: error("تعذر الوصول إلى المجلد المحدد عبر SAF")
-
-                val artifacts = mutableListOf<ScannedArtifact>()
-                var skippedCount = 0
-                var totalBytes = 0L
-
-                fun traverse(node: DocumentFile, prefix: String) {
-                    val children = node.listFiles()
-                    for (child in children) {
-                        val name = child.name ?: continue
-                        val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
-                        if (child.isDirectory) {
-                            traverse(child, relPath)
-                        } else if (child.isFile) {
-                            val uri = child.uri
-                            val digest = computeSha256(appContext, uri)
-                            if (digest != null) {
-                                val size = child.length().coerceAtLeast(0L)
-                                totalBytes += size
-                                artifacts.add(
-                                    ScannedArtifact(
-                                        relativePath = relPath,
-                                        mimeType = child.type,
-                                        sizeBytes = size,
-                                        lastModifiedEpochMs = child.lastModified(),
-                                        sha256 = digest
-                                    )
-                                )
-                            } else {
-                                skippedCount++
-                            }
-                        }
-                    }
+                withContext(Dispatchers.IO) {
+                    scanTreeSync(appContext, treeUri)
                 }
-
-                traverse(root, "")
-                val ordered = artifacts.sortedBy { it.relativePath }
-                val chainDigest = computeChainDigest(ordered)
-
-                ScanSummary(
-                    treeUri = treeUri.toString(),
-                    fileCount = ordered.size,
-                    skippedCount = skippedCount,
-                    totalBytes = totalBytes,
-                    artifacts = ordered,
-                    chainDigestSha256 = chainDigest,
-                    limitations = listOf(
-                        "لا تتوفر سجلات أول استخدام للوسيط أو الحجم التاريخي السابق من المجلد.",
-                        "الفحص مقصور على الملفات الظاهرة ضمن صلاحية SAF الممنوحة دون صلاحيات Root."
-                    )
-                )
             }
-
-            withContext(Dispatchers.Main) {
-                onComplete(result)
-            }
+            onComplete(result)
         }
     }
 
-    private fun computeSha256(context: Context, uri: Uri): String? {
+    fun scanTreeSync(context: Context, treeUri: Uri): ScanSummary {
+        val root = DocumentFile.fromTreeUri(context, treeUri)
+            ?: throw IllegalStateException("INVALID_SAF_TREE_URI")
+        if (!root.exists() || !root.isDirectory) {
+            throw IllegalStateException("SAF_TREE_NOT_ACCESSIBLE")
+        }
+
+        val rawArtifacts = mutableListOf<RawArtifact>()
+        var skippedCount = 0
+        val chainDigest = MessageDigest.getInstance("SHA-256")
+
+        fun walk(dir: DocumentFile, prefix: String) {
+            val children = try {
+                dir.listFiles()
+            } catch (_: Exception) {
+                skippedCount++
+                return
+            }
+
+            val sorted = children.sortedBy { it.name?.lowercase(Locale.US) ?: "" }
+            for (child in sorted) {
+                val name = child.name ?: run {
+                    skippedCount++
+                    continue
+                }
+                val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                when {
+                    child.isDirectory -> walk(child, relPath)
+                    child.isFile -> {
+                        val uri = child.uri
+                        val digestResult = computeFileDigestAndSize(context, uri, child.length())
+                        if (digestResult == null) {
+                            skippedCount++
+                            continue
+                        }
+                        val (sizeBytes, sha256) = digestResult
+                        val category = classifyArtifact(relPath, sizeBytes, sha256)
+                        val isZero = sizeBytes == 0L || sha256 == EMPTY_SHA256
+
+                        chainDigest.update("$relPath|$sizeBytes|$sha256".toByteArray(Charsets.UTF_8))
+
+                        rawArtifacts.add(
+                            RawArtifact(
+                                relativePath = relPath,
+                                sizeBytes = sizeBytes,
+                                sha256 = sha256,
+                                category = category,
+                                isZeroByte = isZero
+                            )
+                        )
+                    }
+                    else -> skippedCount++
+                }
+            }
+        }
+
+        walk(root, "")
+
+        val seenHashes = HashSet<String>(rawArtifacts.size)
+        val categoryCounts = LinkedHashMap<String, Int>()
+        val categoryBytes = LinkedHashMap<String, Long>()
+        var totalBytes = 0L
+        var zeroByteCount = 0
+        var duplicateCount = 0
+
+        val artifacts = rawArtifacts.map { item ->
+            totalBytes += item.sizeBytes
+            if (item.isZeroByte) zeroByteCount++
+
+            val isDup = if (!item.isZeroByte && seenHashes.contains(item.sha256)) {
+                duplicateCount++
+                true
+            } else {
+                if (!item.isZeroByte) seenHashes.add(item.sha256)
+                false
+            }
+
+            val prevCount = categoryCounts[item.category] ?: 0
+            val prevBytes = categoryBytes[item.category] ?: 0L
+            categoryCounts[item.category] = prevCount + 1
+            categoryBytes[item.category] = prevBytes + item.sizeBytes
+
+            ArtifactEntry(
+                relativePath = item.relativePath,
+                sizeBytes = item.sizeBytes,
+                sha256 = item.sha256,
+                category = item.category,
+                isZeroByte = item.isZeroByte,
+                isDuplicate = isDup
+            )
+        }
+
+        val statsMap = LinkedHashMap<String, CategoryStats>()
+        for ((cat, cnt) in categoryCounts) {
+            statsMap[cat] = CategoryStats(
+                count = cnt,
+                bytes = categoryBytes[cat] ?: 0L
+            )
+        }
+
+        val chainHex = chainDigest.digest().toHex()
+        val limitations = listOf(
+            "لا تتوفر سجلات أول استخدام للوسيط أو الحجم التاريخي السابق من المجلد.",
+            "الفحص مقصور على الملفات الظاهرة ضمن صلاحية SAF الممنوحة دون صلاحيات Root."
+        )
+
+        return ScanSummary(
+            treeUri = treeUri.toString(),
+            fileCount = artifacts.size,
+            skippedCount = skippedCount,
+            totalBytes = totalBytes,
+            zeroByteCount = zeroByteCount,
+            duplicateCount = duplicateCount,
+            chainDigestSha256 = chainHex,
+            categoryStats = statsMap,
+            artifacts = artifacts,
+            limitations = limitations
+        )
+    }
+
+    private fun computeFileDigestAndSize(
+        context: Context,
+        uri: Uri,
+        fallbackLength: Long
+    ): Pair<Long, String>? {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        var totalRead = 0L
+
         return try {
-            val digest = MessageDigest.getInstance("SHA-256")
             context.contentResolver.openInputStream(uri)?.use { input ->
-                val buffer = ByteArray(BUFFER_SIZE)
                 while (true) {
                     val read = input.read(buffer)
                     if (read <= 0) break
                     digest.update(buffer, 0, read)
+                    totalRead += read
                 }
-            } ?: return null
-            digest.digest().toHex()
+                val size = if (totalRead == 0L && fallbackLength == 0L) 0L else totalRead
+                size to digest.digest().toHex()
+            }
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun computeChainDigest(artifacts: List<ScannedArtifact>): String {
-        var current = "GENESIS"
-        for (item in artifacts) {
-            val payload = "$current|${item.relativePath}|${item.sizeBytes}|${item.sha256}"
-            val digest = MessageDigest.getInstance("SHA-256")
-            current = digest.digest(payload.toByteArray(Charsets.UTF_8)).toHex()
+    private fun classifyArtifact(relativePath: String, sizeBytes: Long, sha256: String): String {
+        val lower = relativePath.lowercase(Locale.US)
+        if (sizeBytes == 0L || sha256 == EMPTY_SHA256) return "ZERO_BYTE"
+        if (lower.endsWith(".nomedia")) return "NOMEDIA"
+        if (lower.endsWith(".crypt14") || lower.contains(".crypt14")) return "CRYPT14"
+        if (lower.endsWith(".opus")) return "OPUS"
+        if (lower.endsWith(".webp")) return "WEBP"
+        if (lower.endsWith(".tmp") || lower.endsWith(".enc.tmp") || lower.endsWith(".chk.tmp")) return "TEMP"
+        if (lower.endsWith(".bizprofile") || lower.endsWith(".thumbnail")) return "PROFILE_CACHE"
+
+        return when (lower.substringAfterLast('.', "")) {
+            "jpg", "jpeg" -> "JPG"
+            "png" -> "PNG"
+            "mp4" -> "MP4"
+            "pdf" -> "PDF"
+            "zip" -> "ZIP"
+            else -> "OTHER"
         }
-        return current
     }
 
     private fun ByteArray.toHex(): String {
         val sb = StringBuilder(size * 2)
         for (b in this) {
-            sb.append(String.format("%02x", b))
+            sb.append(Character.forDigit((b.toInt() ushr 4) and 0x0F, 16))
+            sb.append(Character.forDigit(b.toInt() and 0x0F, 16))
         }
         return sb.toString()
     }
+
+    private data class RawArtifact(
+        val relativePath: String,
+        val sizeBytes: Long,
+        val sha256: String,
+        val category: String,
+        val isZeroByte: Boolean
+    )
 }
