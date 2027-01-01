@@ -105,10 +105,8 @@ class UsbScannerEngine(
             val maxLun = queryMaxLun(connection, iface, listener)
             val lunCandidates = (0..maxLun).toList()
 
-            // Drain any stale bulk-in data before issuing SCSI commands
             drainBulkIn(connection, epIn)
 
-            // 1. SCSI INQUIRY on LUN 0 (best-effort identity log)
             val inquiryBuf = ByteArray(36)
             val inqResult = executeScsiReadWithRecovery(
                 connection = connection,
@@ -128,7 +126,6 @@ class UsbScannerEngine(
                 listener.onLog("SCSI :: INQUIRY -> $vendor $product")
             }
 
-            // Probe LUNs for a ready medium & valid READ CAPACITY (10)
             var selectedLun = -1
             var lastLba = 0L
             var blockSize = 0
@@ -180,9 +177,9 @@ class UsbScannerEngine(
                 )
 
                 if (capResult.status == CswStatus.PASSED && capResult.transferredBytes >= 8) {
-                    val candLastLba = readUInt32Be(capBuf, 0).toLong() and 0xFFFFFFFFL
-                    val candBlockSize = (readUInt32Be(capBuf, 4).toLong() and 0xFFFFFFFFL).toInt()
-                    if (candBlockSize > 0 && candLastLba > 0L) {
+                    val candLastLba = readUInt32BeLong(capBuf, 0)
+                    val candBlockSize = readUInt32BeLong(capBuf, 4).toInt()
+                    if (candBlockSize in 512..65536 && candLastLba > 0L) {
                         selectedLun = lun
                         lastLba = candLastLba
                         blockSize = candBlockSize
@@ -201,7 +198,6 @@ class UsbScannerEngine(
             val totalSectors = lastLba + 1L
             listener.onLog("SCSI :: CAPACITY LUN=$selectedLun TOTAL_SECTORS=$totalSectors BLOCK_SIZE=${blockSize}B")
 
-            // 4. Raw sequential read-only sector scan + carving
             val sectorsPerChunk = (262144 / blockSize).coerceIn(1, 128)
             val chunkBytes = sectorsPerChunk * blockSize
             val chunkBuf = ByteArray(chunkBytes)
@@ -337,7 +333,6 @@ class UsbScannerEngine(
         listener: Listener
     ): Int {
         val buf = ByteArray(1)
-        // Class-specific GET_MAX_LUN (bmRequestType=0xA1, bRequest=0xFE)
         val rc = connection.controlTransfer(0xA1, 0xFE, 0, iface.id, buf, buf.size, 1000)
         return if (rc == 1) {
             val maxLun = (buf[0].toInt() and 0xFF).coerceIn(0, 3)
@@ -355,8 +350,8 @@ class UsbScannerEngine(
         listener: Listener,
         reason: String
     ) {
-        val reqType = UsbConstants.USB_DIR_OUT or 0x00 or 0x02 // Standard, Endpoint recipient
-        val haltFeature = 0x00 // ENDPOINT_HALT
+        val reqType = UsbConstants.USB_DIR_OUT or 0x00 or 0x02
+        val haltFeature = 0x00
         val rIn = connection.controlTransfer(reqType, 0x01, haltFeature, epIn.address, null, 0, 800)
         val rOut = connection.controlTransfer(reqType, 0x01, haltFeature, epOut.address, null, 0, 800)
         drainBulkIn(connection, epIn)
@@ -564,16 +559,12 @@ class UsbScannerEngine(
         var offset = 0
         var zeroOrShortRetries = 0
         val target = maxLength.coerceAtMost(buffer.size)
-        val packetSize = epIn.maxPacketSize.coerceAtLeast(1)
         while (offset < target && !stopRequested.get()) {
             val remaining = target - offset
             val read = connection.bulkTransfer(epIn, buffer, offset, remaining, timeoutMs)
             if (read > 0) {
                 offset += read
                 zeroOrShortRetries = 0
-                if (read < remaining && read % packetSize != 0) {
-                    break
-                }
             } else if (read == 0) {
                 zeroOrShortRetries++
                 if (zeroOrShortRetries >= 3) break
@@ -608,7 +599,7 @@ class UsbScannerEngine(
         val residue = bb.int
         val statusByte = bb.get().toInt() and 0xFF
 
-        if (signature != 0x53425355 || tag != expectedTag) { // "USBS"
+        if (signature != 0x53425355 || tag != expectedTag) {
             return ScsiResult(CswStatus.PHASE_ERROR, 0, residue)
         }
 
@@ -624,7 +615,7 @@ class UsbScannerEngine(
     private fun buildCbw(tag: Int, dataTransferLength: Int, flags: Int, lun: Int, cdb: ByteArray): ByteArray {
         val cbw = ByteArray(31)
         val bb = ByteBuffer.wrap(cbw).order(ByteOrder.LITTLE_ENDIAN)
-        bb.putInt(0x43425355) // "USBC"
+        bb.putInt(0x43425355)
         bb.putInt(tag)
         bb.putInt(dataTransferLength)
         bb.put(flags.toByte())
@@ -663,11 +654,11 @@ class UsbScannerEngine(
         0x00
     )
 
-    private fun readUInt32Be(buf: ByteArray, offset: Int): Int =
-        ((buf[offset].toInt() and 0xFF) shl 24) or
-            ((buf[offset + 1].toInt() and 0xFF) shl 16) or
-            ((buf[offset + 2].toInt() and 0xFF) shl 8) or
-            (buf[offset + 3].toInt() and 0xFF)
+    private fun readUInt32BeLong(buf: ByteArray, offset: Int): Long =
+        (((buf[offset].toInt() and 0xFF).toLong()) shl 24) or
+            (((buf[offset + 1].toInt() and 0xFF).toLong()) shl 16) or
+            (((buf[offset + 2].toInt() and 0xFF).toLong()) shl 8) or
+            ((buf[offset + 3].toInt() and 0xFF).toLong())
 
     private fun sanitizeAscii(buf: ByteArray, offset: Int, len: Int): String {
         val sb = StringBuilder(len)
@@ -728,7 +719,7 @@ class UsbScannerEngine(
             carve.writtenBytes += allowed.toLong()
         }
 
-        val reachedFooter = hasFooterSignature(carve.ext, data, offset, length)
+        val reachedFooter = carve.writtenBytes > length && hasFooterSignature(carve.ext, data, offset, length)
         val reachedCap = carve.writtenBytes >= carve.maxBytes
         if (reachedFooter || reachedCap) {
             completedItem = finalizeCarve(carve, listener)
