@@ -938,6 +938,14 @@ class MainActivity : AppCompatActivity() {
             color = Color.parseColor("#E5A93C")
             style = Paint.Style.FILL
         }
+        private val exportTrailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#665B9BD5")
+            style = Paint.Style.FILL
+        }
+        private val exportHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#7CC4FA")
+            style = Paint.Style.FILL
+        }
 
         fun advanceSweep(fraction: Float, cursor: Int, isExportStage: Boolean) {
             progressFraction = fraction.coerceIn(0f, 1f)
@@ -999,8 +1007,12 @@ class MainActivity : AppCompatActivity() {
                     if (energy > 0.05f) {
                         val left = c * cellW
                         val top = r * cellH
-                        val paint = if (idx == cursorIndex) headPaint else trailPaint
-                        paint.alpha = (energy * (if (isExportPipe) 150 else 210)).toInt().coerceIn(20, 235)
+                        val paint = if (isExportPipe) {
+                            if (idx == cursorIndex) exportHeadPaint else exportTrailPaint
+                        } else {
+                            if (idx == cursorIndex) headPaint else trailPaint
+                        }
+                        paint.alpha = (energy * (if (isExportPipe) 170 else 210)).toInt().coerceIn(20, 235)
                         canvas.drawRect(left + 1f, top + 1f, left + cellW - 1f, top + cellH - 1f, paint)
                     }
                 }
