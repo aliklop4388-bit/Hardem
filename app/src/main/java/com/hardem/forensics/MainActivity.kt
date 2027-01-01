@@ -30,21 +30,26 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.LinkedList
 import java.util.Locale
+import kotlin.random.Random
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var usbManager: UsbManager
     private var scannerEngine: UsbScannerEngine? = null
     private var scannerJob: Job? = null
+    private var telemetryPulseJob: Job? = null
     private var activeDevice: UsbDevice? = null
     private var receiverRegistered = false
 
     private lateinit var tvStatus: TextView
+    private lateinit var tvLiveStage: TextView
     private lateinit var tvMetrics: TextView
     private lateinit var tvClusters: TextView
     private lateinit var tvLogStream: TextView
@@ -65,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var isScanning = false
     private var isSafScanning = false
     private var isExporting = false
+    private var pulseTick = 0L
 
     private var lastSafSummary: LocalFolderScanner.ScanSummary? = null
 
@@ -76,6 +82,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
         if (treeUri == null) {
+            setLiveTranslation("تم إلغاء اختيار المجلد")
             appendLog("SAF :: FOLDER SELECTION CANCELLED")
             return@registerForActivityResult
         }
@@ -118,9 +125,11 @@ class MainActivity : AppCompatActivity() {
                         activeDevice = device
                         val label = device.productName ?: device.deviceName
                         tvStatus.text = "USB OTG :: CONNECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
+                        setLiveTranslation("تم منح صلاحية USB — جاهز لقراءة القطاعات")
                         appendLog("USB_HOST :: PERMISSION GRANTED -> ${device.deviceName}")
                         beginScanInternal(device)
                     } else {
+                        setLiveTranslation("تم رفض صلاحية USB من المستخدم")
                         appendLog("USB_HOST :: PERMISSION DENIED BY USER")
                     }
                 }
@@ -136,7 +145,8 @@ class MainActivity : AppCompatActivity() {
                         activeDevice = null
                         stopScanInternal(
                             "USB_HOST :: TARGET MEDIA REMOVED",
-                            "USB OTG :: DISCONNECTED\nSTATUS: WAITING FOR TARGET MEDIA"
+                            "USB OTG :: DISCONNECTED\nSTATUS: WAITING FOR TARGET MEDIA",
+                            "تم فصل وسيط USB — الفحص متوقف"
                         )
                     }
                 }
@@ -158,7 +168,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        stopScanInternal("USB_HOST :: ACTIVITY DESTROYED", tvStatus.text.toString())
+        stopTelemetryPulse()
+        stopScanInternal(
+            "USB_HOST :: ACTIVITY DESTROYED",
+            tvStatus.text.toString(),
+            "إغلاق الجلسة"
+        )
         if (receiverRegistered) {
             try {
                 unregisterReceiver(usbReceiver)
@@ -249,16 +264,32 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textTungsten)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE
-            setPadding(0, dp(10), 0, dp(4))
+            setPadding(0, dp(10), 0, dp(3))
         }
         root.addView(tvStatus)
+
+        tvLiveStage = TextView(this).apply {
+            text = "الترجمة الحية: في وضع الاستعداد — اختر فحص SAF أو المسح الخام"
+            setTextColor(Color.parseColor("#9DB0C4"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setBackgroundColor(Color.parseColor("#0D1218"))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(2)
+                bottomMargin = dp(6)
+            }
+        }
+        root.addView(tvLiveStage)
 
         tvMetrics = TextView(this).apply {
             text = "[ RATE: 0.0 MB/s ]  [ BLOCK: 512B ]  [ PROGRESS: 0% ]"
             setTextColor(amberGold)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         root.addView(tvMetrics)
 
@@ -355,12 +386,67 @@ class MainActivity : AppCompatActivity() {
         return root
     }
 
+    private fun startTelemetryPulse(mode: String) {
+        stopTelemetryPulse()
+        pulseTick = 0L
+        val amberGold = Color.parseColor("#E5A93C")
+        val flashAmber = Color.parseColor("#FFE08A")
+        val textTungsten = Color.parseColor("#D8DEE6")
+
+        telemetryPulseJob = lifecycleScope.launch {
+            while (isActive && (isSafScanning || isScanning || isExporting)) {
+                pulseTick++
+                val flash = (pulseTick % 2L) == 0L
+                val sweep = ((pulseTick * 7) % 100) / 100f
+
+                when (mode) {
+                    "SAF" -> {
+                        val phaseMsg = when ((pulseTick / 5L) % 3L) {
+                            0L -> "جاري قراءة شجرة المجلدات والملفات الفرعية عبر SAF..."
+                            1L -> "جاري حساب بصمات SHA-256 وبناء سلسلة التحقق..."
+                            else -> "جاري تصنيف الامتدادات والتحقق من عدم وجود أخطاء..."
+                        }
+                        tvLiveStage.text = "الترجمة الحية: $phaseMsg"
+                        tvMetrics.text = "[ SAF: SCANNING ]  [ PULSE: ${pulseTick} ]  [ CHAIN: CALC ]"
+                        sectorMapView.pulseFrame(sweep, flash, indeterminate = true)
+                    }
+                    "EXPORT" -> {
+                        tvLiveStage.text = "الترجمة الحية: كتابة التقرير وتدقيق السلسلة وحفظ نسخة في التنزيلات..."
+                        tvMetrics.text = "[ EXPORT: ACTIVE ]  [ PULSE: ${pulseTick} ]  [ VAULT -> DL ]"
+                        sectorMapView.pulseFrame(sweep, flash, indeterminate = true)
+                    }
+                    else -> {
+                        tvLiveStage.text = "الترجمة الحية: قراءة قطاعات 512B والبحث عن تواقيع الملفات..."
+                        sectorMapView.pulseFrame(sectorMapView.progressFraction.coerceAtLeast(sweep * 0.25f), flash, indeterminate = false)
+                    }
+                }
+
+                tvMetrics.setTextColor(if (flash) flashAmber else amberGold)
+                tvClusters.setTextColor(if (flash) flashAmber else textTungsten)
+                delay(140L)
+            }
+            tvMetrics.setTextColor(amberGold)
+            tvClusters.setTextColor(textTungsten)
+        }
+    }
+
+    private fun stopTelemetryPulse() {
+        telemetryPulseJob?.cancel()
+        telemetryPulseJob = null
+    }
+
+    private fun setLiveTranslation(message: String) {
+        tvLiveStage.text = "الترجمة الحية: $message"
+    }
+
     private fun launchSafFolderPicker() {
         if (isSafScanning) {
+            setLiveTranslation("فحص SAF قيد التشغيل حالياً")
             appendLog("SAF :: SCAN ALREADY IN PROGRESS")
             return
         }
         val savedUri = prefs.getString("last_tree_uri", null)?.let { Uri.parse(it) }
+        setLiveTranslation("بانتظار اختيار المجلد المطلوب فحصه...")
         safFolderPicker.launch(savedUri)
     }
 
@@ -374,6 +460,7 @@ class MainActivity : AppCompatActivity() {
         zipCount = 0
         updateClustersText()
         sectorMapView.reset()
+        startTelemetryPulse("SAF")
         appendLog("SAF :: SCAN STARTED -> $treeUri")
 
         LocalFolderScanner.scanTreeAsync(
@@ -382,6 +469,7 @@ class MainActivity : AppCompatActivity() {
             treeUri = treeUri
         ) { result ->
             isSafScanning = false
+            stopTelemetryPulse()
             btnSafScan.text = "فحص SAF"
             result.onSuccess { summary ->
                 lastSafSummary = summary
@@ -399,8 +487,11 @@ class MainActivity : AppCompatActivity() {
                 sectorMapView.updateProgress(1f, summary.fileCount > 0)
                 tvMetrics.text = "[ SAF FILES: ${summary.fileCount} ]  [ SKIP: ${summary.skippedCount} ]  [ CHAIN: OK ]"
                 tvStatus.text = "SAF :: VERIFIED (${summary.fileCount} FILES, ${summary.totalBytes} B)\nCHAIN_SHA256: ${summary.chainDigestSha256.take(16)}..."
+                setLiveTranslation("اكتمل فحص ${summary.fileCount} ملفاً — السلسلة سليمة بدون تخطٍ")
                 appendLog("SAF :: FILES=${summary.fileCount} SKIP=${summary.skippedCount} CHAIN=${summary.chainDigestSha256}")
             }.onFailure { err ->
+                sectorMapView.reset()
+                setLiveTranslation("تعذر إتمام الفحص — راجع السجل أدناه")
                 appendLog("SAF_ERR :: ${err.message ?: err.javaClass.simpleName}")
             }
         }
@@ -426,20 +517,27 @@ class MainActivity : AppCompatActivity() {
         activeDevice = device
         if (device == null) {
             tvStatus.text = "USB OTG :: NO DEVICE\nSTATUS: WAITING FOR TARGET MEDIA"
+            setLiveTranslation("لا يوجد جهاز USB موصول — فحص SAF متاح محلياً")
             return
         }
         val label = device.productName ?: device.deviceName
         tvStatus.text = "USB OTG :: DETECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
+        setLiveTranslation("تم اكتشاف وسيط USB ($label) بوضع قراءة فقط")
         appendLog("USB_HOST :: DEVICE FOUND -> ${device.deviceName}")
     }
 
     private fun onScanButtonClicked() {
         if (isScanning) {
-            stopScanInternal("SCAN :: ABORTED BY OPERATOR", tvStatus.text.toString())
+            stopScanInternal(
+                "SCAN :: ABORTED BY OPERATOR",
+                tvStatus.text.toString(),
+                "تم إيقاف المسح الخام يدوياً"
+            )
             return
         }
         val device = activeDevice ?: usbManager.deviceList.values.firstOrNull()
         if (device == null) {
+            setLiveTranslation("لا يوجد جهاز USB موصول للمسح الخام")
             appendLog("USB_HOST :: NO USB DEVICE ATTACHED")
             return
         }
@@ -454,6 +552,7 @@ class MainActivity : AppCompatActivity() {
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val pendingIntent = PendingIntent.getBroadcast(this, 0, intent, flags)
             usbManager.requestPermission(device, pendingIntent)
+            setLiveTranslation("طلب صلاحية الوصول إلى جهاز USB...")
             appendLog("USB_HOST :: REQUESTING PERMISSION -> ${device.deviceName}")
         }
     }
@@ -472,12 +571,16 @@ class MainActivity : AppCompatActivity() {
         scannerEngine = engine
         isScanning = true
         btnStartScan.text = "إيقاف ■"
+        startTelemetryPulse("USB")
 
         scannerJob = lifecycleScope.launch {
             try {
                 engine.startRawScan(device, object : UsbScannerEngine.Listener {
                     override fun onLog(line: String, isMatch: Boolean) {
-                        runOnUiThread { appendLog(line) }
+                        runOnUiThread {
+                            appendLog(line)
+                            if (isMatch) setLiveTranslation("تم التقاط توقيع ملف خام جديد!")
+                        }
                     }
 
                     override fun onProgress(scannedSectors: Long, totalSectors: Long, speedMbPerSec: Double) {
@@ -490,6 +593,7 @@ class MainActivity : AppCompatActivity() {
                                 speedMbPerSec,
                                 pct
                             )
+                            setLiveTranslation("مسح القطاعات: $pct% بسرعة ${String.format(Locale.US, "%.1f", speedMbPerSec)} MB/s")
                             sectorMapView.updateProgress(ratio, false)
                         }
                     }
@@ -504,24 +608,29 @@ class MainActivity : AppCompatActivity() {
                                 "zip" -> zipCount++
                             }
                             updateClustersText()
+                            setLiveTranslation("استخراج ملف ${item.ext.uppercase(Locale.US)} خام")
                             sectorMapView.updateProgress(sectorMapView.progressFraction, true)
                         }
                     }
 
                     override fun onFinished(totalFound: Int) {
                         runOnUiThread {
+                            stopTelemetryPulse()
                             isScanning = false
                             scannerEngine = null
                             btnStartScan.text = "المسح الخام ▶"
+                            setLiveTranslation("اكتمل المسح الخام — إجمالي الملفات: $totalFound")
                             appendLog("SCAN :: FINISHED (TOTAL=$totalFound)")
                         }
                     }
 
                     override fun onError(message: String) {
                         runOnUiThread {
+                            stopTelemetryPulse()
                             isScanning = false
                             scannerEngine = null
                             btnStartScan.text = "المسح الخام ▶"
+                            setLiveTranslation("خطأ أثناء المسح الخام — راجع السجل")
                             appendLog("ERR :: $message")
                         }
                     }
@@ -530,13 +639,15 @@ class MainActivity : AppCompatActivity() {
                 if (scannerEngine === engine) {
                     scannerEngine = null
                 }
+                stopTelemetryPulse()
                 isScanning = false
                 btnStartScan.text = "المسح الخام ▶"
             }
         }
     }
 
-    private fun stopScanInternal(logMsg: String, statusText: String) {
+    private fun stopScanInternal(logMsg: String, statusText: String, liveMsg: String) {
+        stopTelemetryPulse()
         scannerJob?.cancel()
         scannerJob = null
         scannerEngine?.stop()
@@ -544,6 +655,7 @@ class MainActivity : AppCompatActivity() {
         isScanning = false
         btnStartScan.text = "المسح الخام ▶"
         tvStatus.text = statusText
+        setLiveTranslation(liveMsg)
         appendLog(logMsg)
     }
 
@@ -551,11 +663,26 @@ class MainActivity : AppCompatActivity() {
         if (isExporting) return
         isExporting = true
         val snapshotLogs = logLines.toList()
-        val snapshotCounts = "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
         val snapshotSaf = lastSafSummary
+        val syncedCounts = if (snapshotSaf != null) {
+            var j = 0; var p = 0; var m = 0; var d = 0; var z = 0
+            snapshotSaf.artifacts.forEach { item ->
+                when (item.relativePath.substringAfterLast('.', "").lowercase(Locale.US)) {
+                    "jpg", "jpeg" -> j++
+                    "png" -> p++
+                    "mp4" -> m++
+                    "pdf" -> d++
+                    "zip" -> z++
+                }
+            }
+            "JPG=$j PNG=$p MP4=$m PDF=$d ZIP=$z"
+        } else {
+            "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
+        }
         val vaultDir = vaultFolder
         val outPath = outputFolder.absolutePath
 
+        startTelemetryPulse("EXPORT")
         lifecycleScope.launch {
             try {
                 val reportPath = withContext(Dispatchers.IO) {
@@ -566,7 +693,7 @@ class MainActivity : AppCompatActivity() {
                     val content = buildString {
                         appendLine("HARDEM FORENSIC SESSION SUMMARY")
                         appendLine("OUTPUT_DIR: $outPath")
-                        appendLine("COUNTS: $snapshotCounts")
+                        appendLine("COUNTS: $syncedCounts")
                         if (snapshotSaf != null) {
                             appendLine("SAF_TREE: ${snapshotSaf.treeUri}")
                             appendLine("SAF_FILES: ${snapshotSaf.fileCount}")
@@ -598,8 +725,9 @@ class MainActivity : AppCompatActivity() {
                     saveReportsToDownloads(vaultDir)
                 }
             } catch (e: Exception) {
+                stopTelemetryPulse()
+                setLiveTranslation("فشل تصدير التقرير — راجع السجل")
                 appendLog("EXPORT_ERR :: ${e.message ?: e.javaClass.simpleName}")
-            } finally {
                 isExporting = false
             }
         }
@@ -678,12 +806,18 @@ class MainActivity : AppCompatActivity() {
                     result
                 }
                 if (saved.isEmpty()) {
+                    setLiveTranslation("لم يُعثر على ملفات تقارير لنسخها")
                     appendLog("DL_EXPORT :: NO REPORT FILES FOUND")
                 } else {
+                    setLiveTranslation("تم حفظ التقارير في Download/Hardem_Exports")
                     appendLog("DL_EXPORT :: SAVED -> Download/Hardem_Exports/${saved.joinToString(", ")}")
                 }
             } catch (e: Exception) {
+                setLiveTranslation("خطأ أثناء نسخ التقرير إلى التنزيلات")
                 appendLog("DL_EXPORT_ERR :: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                stopTelemetryPulse()
+                isExporting = false
             }
         }
     }
@@ -711,6 +845,9 @@ class MainActivity : AppCompatActivity() {
         var progressFraction: Float = 0f
             private set
         private var lastHit: Boolean = false
+        private var isIndeterminate: Boolean = false
+        private var flashActive: Boolean = false
+        private var activeCells = IntArray(16 * 6)
 
         private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#1D232C")
@@ -721,20 +858,44 @@ class MainActivity : AppCompatActivity() {
             color = Color.parseColor("#33E5A93C")
             style = Paint.Style.FILL
         }
+        private val cellPulsePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#66E5A93C")
+            style = Paint.Style.FILL
+        }
         private val hitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E5A93C")
             style = Paint.Style.FILL
+        }
+        private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFE08A")
+            style = Paint.Style.FILL
+        }
+
+        fun pulseFrame(fraction: Float, flash: Boolean, indeterminate: Boolean) {
+            progressFraction = fraction.coerceIn(0f, 1f)
+            flashActive = flash
+            isIndeterminate = indeterminate
+            for (i in activeCells.indices) {
+                if (activeCells[i] > 0) activeCells[i]--
+                if (Random.nextInt(100) < 18) activeCells[i] = 4
+            }
+            invalidate()
         }
 
         fun updateProgress(fraction: Float, hit: Boolean) {
             progressFraction = fraction.coerceIn(0f, 1f)
             lastHit = hit
+            isIndeterminate = false
+            flashActive = hit
             invalidate()
         }
 
         fun reset() {
             progressFraction = 0f
             lastHit = false
+            isIndeterminate = false
+            flashActive = false
+            activeCells.fill(0)
             invalidate()
         }
 
@@ -744,18 +905,37 @@ class MainActivity : AppCompatActivity() {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            canvas.drawRect(0f, 0f, w, h, gridPaint)
             val cols = 16
             val rows = 6
             val cellW = w / cols
             val cellH = h / rows
+
+            if (!isIndeterminate) {
+                val scannedW = w * progressFraction
+                canvas.drawRect(0f, 0f, scannedW, h, fillPaint)
+            }
+
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val idx = r * cols + c
+                    val strength = activeCells[idx]
+                    if (strength > 0) {
+                        val left = c * cellW
+                        val top = r * cellH
+                        val paint = if (flashActive && strength >= 3) flashPaint else cellPulsePaint
+                        canvas.drawRect(left + 1f, top + 1f, left + cellW - 1f, top + cellH - 1f, paint)
+                    }
+                }
+            }
+
+            canvas.drawRect(0f, 0f, w, h, gridPaint)
             for (c in 1 until cols) canvas.drawLine(c * cellW, 0f, c * cellW, h, gridPaint)
             for (r in 1 until rows) canvas.drawLine(0f, r * cellH, w, r * cellH, gridPaint)
 
-            val scannedW = w * progressFraction
-            canvas.drawRect(0f, 0f, scannedW, h, fillPaint)
-            if (lastHit && scannedW > 6f) {
-                canvas.drawRect((scannedW - 8f).coerceAtLeast(0f), 0f, scannedW, h, hitPaint)
+            val markerX = w * progressFraction
+            if (markerX > 4f) {
+                val paint = if (flashActive || lastHit) hitPaint else cellPulsePaint
+                canvas.drawRect((markerX - 10f).coerceAtLeast(0f), 0f, markerX, h, paint)
             }
         }
     }
