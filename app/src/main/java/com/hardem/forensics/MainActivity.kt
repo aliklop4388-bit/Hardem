@@ -41,6 +41,30 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class SafBucket {
+        RECOVERABLE_MEDIA,
+        CACHE_EXCLUDED,
+        TEMP_EXCLUDED,
+        ZERO_BYTE_EXCLUDED,
+        DB_ENCRYPTED,
+        OTHER_VERIFIED
+    }
+
+    private data class SafBreakdown(
+        var jpg: Int = 0,
+        var png: Int = 0,
+        var mp4: Int = 0,
+        var pdf: Int = 0,
+        var zip: Int = 0,
+        var cacheExcluded: Int = 0,
+        var tempExcluded: Int = 0,
+        var zeroByteExcluded: Int = 0,
+        var dbEncrypted: Int = 0
+    ) {
+        val totalExcluded: Int get() = cacheExcluded + tempExcluded + zeroByteExcluded
+        val carvedMediaTotal: Int get() = jpg + png
+    }
+
     private lateinit var usbManager: UsbManager
     private var scannerEngine: UsbScannerEngine? = null
     private var scannerJob: Job? = null
@@ -76,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private var mp4Count = 0
     private var zipCount = 0
     private var cacheExcludedCount = 0
+    private var lastSafBreakdown = SafBreakdown()
     private var isScanning = false
     private var isSafScanning = false
     private var isExporting = false
@@ -250,14 +275,16 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            ).apply {
+                marginStart = dp(10)
+            }
         }
 
         val tvFingerprintBackdrop = TextView(this).apply {
             text = "FP"
             setTextColor(amberGold)
             alpha = 0.16f
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 38f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 36f)
             gravity = Gravity.CENTER
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -269,7 +296,7 @@ class MainActivity : AppCompatActivity() {
         val tvBrand = TextView(this).apply {
             text = "هاردم"
             setTextColor(textTungsten)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
             layoutParams = FrameLayout.LayoutParams(
@@ -400,6 +427,7 @@ class MainActivity : AppCompatActivity() {
             text = "الترجمة الحية: في وضع الاستعداد — اختر فحص SAF أو المسح الخام"
             setTextColor(Color.parseColor("#D6B672"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            gravity = Gravity.START
             background = roundedBox(dimAmberBg, dimAmberBorder, dp(6))
             setPadding(dp(8), dp(5), dp(8), dp(5))
             layoutParams = LinearLayout.LayoutParams(
@@ -543,12 +571,45 @@ class MainActivity : AppCompatActivity() {
         return root
     }
 
+    private fun classifySafArtifact(relativePath: String, sizeBytes: Long): Pair<SafBucket, String> {
+        val lower = relativePath.lowercase(Locale.US)
+        val ext = lower.substringAfterLast('.', "")
+
+        if (sizeBytes == 0L || lower.endsWith("/.nomedia") || lower == ".nomedia") {
+            return SafBucket.ZERO_BYTE_EXCLUDED to ext
+        }
+        if (lower.endsWith(".tmp") || lower.endsWith(".temp") || lower.endsWith(".partial")) {
+            return SafBucket.TEMP_EXCLUDED to ext
+        }
+        if (
+            lower.endsWith(".bizprofile") ||
+            lower.endsWith(".thumbnail") ||
+            lower.contains("/thumbnails/") ||
+            lower.contains("/.thumbs/") ||
+            lower.contains("/cache/") ||
+            lower.contains("/status_")
+        ) {
+            return SafBucket.CACHE_EXCLUDED to ext
+        }
+        if (ext == "crypt14" || ext == "crypt15" || ext == "db" || ext == "sqlite" || lower.contains(".crypt14")) {
+            return SafBucket.DB_ENCRYPTED to ext
+        }
+        return when (ext) {
+            "jpg", "jpeg", "png", "mp4", "pdf", "zip" -> SafBucket.RECOVERABLE_MEDIA to ext
+            else -> SafBucket.OTHER_VERIFIED to ext
+        }
+    }
+
     private fun updateSummaryCards() {
         val carvedTotal = jpgCount + pngCount
         tvCarvedCount.text = carvedTotal.toString()
         tvCarvedMeta.text = "JPG: $jpgCount | PNG: $pngCount"
         tvCacheCount.text = cacheExcludedCount.toString()
-        tvCacheMeta.text = "مستبعد من الاستعادة"
+        tvCacheMeta.text = if (lastSessionMode == "SAF") {
+            "كاش ${lastSafBreakdown.cacheExcluded} | مؤقت ${lastSafBreakdown.tempExcluded} | صفري ${lastSafBreakdown.zeroByteExcluded}"
+        } else {
+            "مستبعد من الاستعادة"
+        }
     }
 
     private fun startTelemetryPulse(mode: String) {
@@ -645,6 +706,7 @@ class MainActivity : AppCompatActivity() {
         mp4Count = 0
         zipCount = 0
         cacheExcludedCount = 0
+        lastSafBreakdown = SafBreakdown()
         updateClustersText()
         updateSummaryCards()
         sectorMapView.reset()
@@ -661,22 +723,32 @@ class MainActivity : AppCompatActivity() {
             btnSafScan.text = "فحص SAF"
             result.onSuccess { summary ->
                 lastSafSummary = summary
-                var cached = 0
+                val breakdown = SafBreakdown()
                 summary.artifacts.forEach { item ->
-                    val lower = item.relativePath.lowercase(Locale.US)
-                    if (lower.endsWith(".bizprofile") || lower.endsWith(".thumbnail") || lower.contains("/status_")) {
-                        cached++
-                    } else {
-                        when (lower.substringAfterLast('.', "")) {
-                            "jpg", "jpeg" -> jpgCount++
-                            "png" -> pngCount++
-                            "pdf" -> pdfCount++
-                            "mp4" -> mp4Count++
-                            "zip" -> zipCount++
+                    val (bucket, ext) = classifySafArtifact(item.relativePath, item.sizeBytes)
+                    when (bucket) {
+                        SafBucket.ZERO_BYTE_EXCLUDED -> breakdown.zeroByteExcluded++
+                        SafBucket.TEMP_EXCLUDED -> breakdown.tempExcluded++
+                        SafBucket.CACHE_EXCLUDED -> breakdown.cacheExcluded++
+                        SafBucket.DB_ENCRYPTED -> breakdown.dbEncrypted++
+                        SafBucket.RECOVERABLE_MEDIA -> when (ext) {
+                            "jpg", "jpeg" -> breakdown.jpg++
+                            "png" -> breakdown.png++
+                            "mp4" -> breakdown.mp4++
+                            "pdf" -> breakdown.pdf++
+                            "zip" -> breakdown.zip++
                         }
+                        SafBucket.OTHER_VERIFIED -> Unit
                     }
                 }
-                cacheExcludedCount = cached
+                jpgCount = breakdown.jpg
+                pngCount = breakdown.png
+                mp4Count = breakdown.mp4
+                pdfCount = breakdown.pdf
+                zipCount = breakdown.zip
+                cacheExcludedCount = breakdown.totalExcluded
+                lastSafBreakdown = breakdown
+
                 updateClustersText()
                 updateSummaryCards()
                 flashClustersOnHit()
@@ -688,7 +760,7 @@ class MainActivity : AppCompatActivity() {
 
                 tvMetrics.text = "[ SAF FILES: ${summary.fileCount} ]  [ SKIP: ${summary.skippedCount} ]  [ CHAIN: OK ]"
                 setLiveTranslation("اكتمل فحص ${summary.fileCount} ملفاً — السلسلة موثقة")
-                appendLog("SAF :: FILES=${summary.fileCount} CACHE_EXCLUDED=$cached SKIP=${summary.skippedCount} CHAIN=${summary.chainDigestSha256}")
+                appendLog("SAF :: FILES=${summary.fileCount} EXCLUDED=${breakdown.totalExcluded} (C=${breakdown.cacheExcluded}/T=${breakdown.tempExcluded}/Z=${breakdown.zeroByteExcluded}) DB=${breakdown.dbEncrypted} SKIP=${summary.skippedCount}")
             }.onFailure { err ->
                 sectorMapView.reset()
                 setLiveTranslation("تعذر إتمام الفحص — راجع السجل")
@@ -768,6 +840,7 @@ class MainActivity : AppCompatActivity() {
         mp4Count = 0
         zipCount = 0
         cacheExcludedCount = 0
+        lastSafBreakdown = SafBreakdown()
         updateClustersText()
         updateSummaryCards()
         sectorMapView.reset()
@@ -877,24 +950,32 @@ class MainActivity : AppCompatActivity() {
         val snapshotSaf = if (mode == "SAF") lastSafSummary else null
         val snapshotOtg = if (mode == "OTG") recoveredOtgFiles.toList() else emptyList()
 
-        val syncedCounts = if (mode == "SAF" && snapshotSaf != null) {
-            var j = 0; var p = 0; var m = 0; var d = 0; var z = 0
-            snapshotSaf.artifacts.forEach { item ->
-                val lower = item.relativePath.lowercase(Locale.US)
-                if (!lower.endsWith(".bizprofile") && !lower.endsWith(".thumbnail") && !lower.contains("/status_")) {
-                    when (lower.substringAfterLast('.', "")) {
-                        "jpg", "jpeg" -> j++
-                        "png" -> p++
-                        "mp4" -> m++
-                        "pdf" -> d++
-                        "zip" -> z++
+        val breakdown = if (mode == "SAF" && snapshotSaf != null) {
+            SafBreakdown().apply {
+                snapshotSaf.artifacts.forEach { item ->
+                    val (bucket, ext) = classifySafArtifact(item.relativePath, item.sizeBytes)
+                    when (bucket) {
+                        SafBucket.ZERO_BYTE_EXCLUDED -> zeroByteExcluded++
+                        SafBucket.TEMP_EXCLUDED -> tempExcluded++
+                        SafBucket.CACHE_EXCLUDED -> cacheExcluded++
+                        SafBucket.DB_ENCRYPTED -> dbEncrypted++
+                        SafBucket.RECOVERABLE_MEDIA -> when (ext) {
+                            "jpg", "jpeg" -> jpg++
+                            "png" -> png++
+                            "mp4" -> mp4++
+                            "pdf" -> pdf++
+                            "zip" -> zip++
+                        }
+                        SafBucket.OTHER_VERIFIED -> Unit
                     }
                 }
             }
-            "JPG=$j PNG=$p MP4=$m PDF=$d ZIP=$z"
         } else {
-            "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
+            SafBreakdown(jpg = jpgCount, png = pngCount, mp4 = mp4Count, pdf = pdfCount, zip = zipCount)
         }
+
+        val syncedCounts = "JPG=${breakdown.jpg} PNG=${breakdown.png} MP4=${breakdown.mp4} PDF=${breakdown.pdf} ZIP=${breakdown.zip}"
+        val excludedTotal = if (mode == "SAF") breakdown.totalExcluded else cacheExcludedCount
 
         val vaultDir = vaultFolder
         val outPath = outputFolder.absolutePath
@@ -912,7 +993,10 @@ class MainActivity : AppCompatActivity() {
                         appendLine("MODE: $mode")
                         appendLine("OUTPUT_DIR: $outPath")
                         appendLine("COUNTS: $syncedCounts")
-                        appendLine("EXCLUDED_CACHE_COUNT: $cacheExcludedCount")
+                        appendLine("EXCLUDED_CACHE_COUNT: $excludedTotal")
+                        if (mode == "SAF") {
+                            appendLine("SAF_BREAKDOWN: CACHE=${breakdown.cacheExcluded} TEMP=${breakdown.tempExcluded} ZERO_BYTE=${breakdown.zeroByteExcluded} DB_CRYPT=${breakdown.dbEncrypted}")
+                        }
                         if (mode == "OTG") {
                             appendLine("OTG_RECOVERED_COUNT: ${snapshotOtg.size}")
                             appendLine("--- OTG CARVED FILES ---")
