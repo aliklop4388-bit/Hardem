@@ -37,7 +37,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.LinkedList
 import java.util.Locale
-import kotlin.random.Random
 
 class MainActivity : AppCompatActivity() {
 
@@ -390,40 +389,49 @@ class MainActivity : AppCompatActivity() {
         stopTelemetryPulse()
         pulseTick = 0L
         val amberGold = Color.parseColor("#E5A93C")
-        val flashAmber = Color.parseColor("#FFE08A")
+        val brightGold = Color.parseColor("#F4C76A")
         val textTungsten = Color.parseColor("#D8DEE6")
 
         telemetryPulseJob = lifecycleScope.launch {
             while (isActive && (isSafScanning || isScanning || isExporting)) {
                 pulseTick++
-                val flash = (pulseTick % 2L) == 0L
-                val sweep = ((pulseTick * 7) % 100) / 100f
+                val totalCells = 16 * 6
+                val cursor = ((pulseTick * 2L) % totalCells).toInt()
+                val ratio = cursor.toFloat() / totalCells.toFloat()
 
                 when (mode) {
                     "SAF" -> {
-                        val phaseMsg = when ((pulseTick / 5L) % 3L) {
-                            0L -> "جاري قراءة شجرة المجلدات والملفات الفرعية عبر SAF..."
-                            1L -> "جاري حساب بصمات SHA-256 وبناء سلسلة التحقق..."
-                            else -> "جاري تصنيف الامتدادات والتحقق من عدم وجود أخطاء..."
+                        val phaseMsg = when ((pulseTick / 12L) % 3L) {
+                            0L -> "قراءة شجرة الملفات والمدخلات عبر SAF"
+                            1L -> "حساب بصمات SHA-256 وبناء سلسلة التحقق"
+                            else -> "تدقيق الامتدادات والتحقق من سلامة السلسلة"
                         }
                         tvLiveStage.text = "الترجمة الحية: $phaseMsg"
-                        tvMetrics.text = "[ SAF: SCANNING ]  [ PULSE: ${pulseTick} ]  [ CHAIN: CALC ]"
-                        sectorMapView.pulseFrame(sweep, flash, indeterminate = true)
+                        tvMetrics.text = "[ SAF: STREAM ]  [ CURSOR: $cursor/$totalCells ]  [ CHAIN: LIVE ]"
+                        sectorMapView.advanceSweep(ratio, cursor, isExportStage = false)
                     }
                     "EXPORT" -> {
-                        tvLiveStage.text = "الترجمة الحية: كتابة التقرير وتدقيق السلسلة وحفظ نسخة في التنزيلات..."
-                        tvMetrics.text = "[ EXPORT: ACTIVE ]  [ PULSE: ${pulseTick} ]  [ VAULT -> DL ]"
-                        sectorMapView.pulseFrame(sweep, flash, indeterminate = true)
+                        val exportStep = when ((pulseTick / 8L) % 3L) {
+                            0L -> "كتابة session_summary.txt في الخزنة"
+                            1L -> "تدقيق السلسلة وإنتاج audit_report.txt"
+                            else -> "نقل التقارير إلى Download/Hardem_Exports"
+                        }
+                        tvLiveStage.text = "الترجمة الحية: $exportStep"
+                        tvMetrics.text = "[ EXPORT: PIPE ]  [ STAGE: ${(pulseTick / 8L) % 3L + 1}/3 ]  [ VAULT -> DL ]"
+                        sectorMapView.advanceSweep(ratio, cursor, isExportStage = true)
                     }
                     else -> {
-                        tvLiveStage.text = "الترجمة الحية: قراءة قطاعات 512B والبحث عن تواقيع الملفات..."
-                        sectorMapView.pulseFrame(sectorMapView.progressFraction.coerceAtLeast(sweep * 0.25f), flash, indeterminate = false)
+                        tvLiveStage.text = "الترجمة الحية: مسح تسلسلي لقطاعات 512B"
+                        sectorMapView.advanceSweep(
+                            sectorMapView.progressFraction.coerceAtLeast(ratio),
+                            cursor,
+                            isExportStage = false
+                        )
                     }
                 }
 
-                tvMetrics.setTextColor(if (flash) flashAmber else amberGold)
-                tvClusters.setTextColor(if (flash) flashAmber else textTungsten)
-                delay(140L)
+                tvMetrics.setTextColor(if ((pulseTick % 4L) == 0L) brightGold else amberGold)
+                delay(160L)
             }
             tvMetrics.setTextColor(amberGold)
             tvClusters.setTextColor(textTungsten)
@@ -433,6 +441,18 @@ class MainActivity : AppCompatActivity() {
     private fun stopTelemetryPulse() {
         telemetryPulseJob?.cancel()
         telemetryPulseJob = null
+        sectorMapView.settle()
+    }
+
+    private fun flashClustersOnHit() {
+        val highlight = Color.parseColor("#F4C76A")
+        val normal = Color.parseColor("#D8DEE6")
+        tvClusters.setTextColor(highlight)
+        tvClusters.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                tvClusters.setTextColor(normal)
+            }
+        }, 220L)
     }
 
     private fun setLiveTranslation(message: String) {
@@ -446,7 +466,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val savedUri = prefs.getString("last_tree_uri", null)?.let { Uri.parse(it) }
-        setLiveTranslation("بانتظار اختيار المجلد المطلوب فحصه...")
+        setLiveTranslation("بانتظار اختيار المجلد المطلوب فحصه")
         safFolderPicker.launch(savedUri)
     }
 
@@ -484,14 +504,15 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 updateClustersText()
+                flashClustersOnHit()
                 sectorMapView.updateProgress(1f, summary.fileCount > 0)
                 tvMetrics.text = "[ SAF FILES: ${summary.fileCount} ]  [ SKIP: ${summary.skippedCount} ]  [ CHAIN: OK ]"
                 tvStatus.text = "SAF :: VERIFIED (${summary.fileCount} FILES, ${summary.totalBytes} B)\nCHAIN_SHA256: ${summary.chainDigestSha256.take(16)}..."
-                setLiveTranslation("اكتمل فحص ${summary.fileCount} ملفاً — السلسلة سليمة بدون تخطٍ")
+                setLiveTranslation("اكتمل فحص ${summary.fileCount} ملفاً — السلسلة موثقة")
                 appendLog("SAF :: FILES=${summary.fileCount} SKIP=${summary.skippedCount} CHAIN=${summary.chainDigestSha256}")
             }.onFailure { err ->
                 sectorMapView.reset()
-                setLiveTranslation("تعذر إتمام الفحص — راجع السجل أدناه")
+                setLiveTranslation("تعذر إتمام الفحص — راجع السجل")
                 appendLog("SAF_ERR :: ${err.message ?: err.javaClass.simpleName}")
             }
         }
@@ -517,7 +538,7 @@ class MainActivity : AppCompatActivity() {
         activeDevice = device
         if (device == null) {
             tvStatus.text = "USB OTG :: NO DEVICE\nSTATUS: WAITING FOR TARGET MEDIA"
-            setLiveTranslation("لا يوجد جهاز USB موصول — فحص SAF متاح محلياً")
+            setLiveTranslation("لا يوجد جهاز USB موصول — فحص SAF متاح")
             return
         }
         val label = device.productName ?: device.deviceName
@@ -552,7 +573,7 @@ class MainActivity : AppCompatActivity() {
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val pendingIntent = PendingIntent.getBroadcast(this, 0, intent, flags)
             usbManager.requestPermission(device, pendingIntent)
-            setLiveTranslation("طلب صلاحية الوصول إلى جهاز USB...")
+            setLiveTranslation("طلب صلاحية الوصول إلى جهاز USB")
             appendLog("USB_HOST :: REQUESTING PERMISSION -> ${device.deviceName}")
         }
     }
@@ -579,7 +600,7 @@ class MainActivity : AppCompatActivity() {
                     override fun onLog(line: String, isMatch: Boolean) {
                         runOnUiThread {
                             appendLog(line)
-                            if (isMatch) setLiveTranslation("تم التقاط توقيع ملف خام جديد!")
+                            if (isMatch) setLiveTranslation("تم رصد توقيع ملف خام")
                         }
                     }
 
@@ -593,7 +614,7 @@ class MainActivity : AppCompatActivity() {
                                 speedMbPerSec,
                                 pct
                             )
-                            setLiveTranslation("مسح القطاعات: $pct% بسرعة ${String.format(Locale.US, "%.1f", speedMbPerSec)} MB/s")
+                            setLiveTranslation("قراءة القطاعات: $pct% بسرعة ${String.format(Locale.US, "%.1f", speedMbPerSec)} MB/s")
                             sectorMapView.updateProgress(ratio, false)
                         }
                     }
@@ -608,7 +629,8 @@ class MainActivity : AppCompatActivity() {
                                 "zip" -> zipCount++
                             }
                             updateClustersText()
-                            setLiveTranslation("استخراج ملف ${item.ext.uppercase(Locale.US)} خام")
+                            flashClustersOnHit()
+                            setLiveTranslation("التقاط ملف ${item.ext.uppercase(Locale.US)} خام")
                             sectorMapView.updateProgress(sectorMapView.progressFraction, true)
                         }
                     }
@@ -619,7 +641,7 @@ class MainActivity : AppCompatActivity() {
                             isScanning = false
                             scannerEngine = null
                             btnStartScan.text = "المسح الخام ▶"
-                            setLiveTranslation("اكتمل المسح الخام — إجمالي الملفات: $totalFound")
+                            setLiveTranslation("اكتمل المسح الخام — الملفات المستخرجة: $totalFound")
                             appendLog("SCAN :: FINISHED (TOTAL=$totalFound)")
                         }
                     }
@@ -845,9 +867,10 @@ class MainActivity : AppCompatActivity() {
         var progressFraction: Float = 0f
             private set
         private var lastHit: Boolean = false
-        private var isIndeterminate: Boolean = false
-        private var flashActive: Boolean = false
-        private var activeCells = IntArray(16 * 6)
+        private var isStreaming: Boolean = false
+        private var isExportPipe: Boolean = false
+        private var cursorIndex: Int = -1
+        private val cellEnergy = FloatArray(16 * 6)
 
         private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#1D232C")
@@ -855,29 +878,34 @@ class MainActivity : AppCompatActivity() {
             style = Paint.Style.STROKE
         }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#33E5A93C")
+            color = Color.parseColor("#2EE5A93C")
             style = Paint.Style.FILL
         }
-        private val cellPulsePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#66E5A93C")
+            style = Paint.Style.FILL
+        }
+        private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F4C76A")
             style = Paint.Style.FILL
         }
         private val hitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E5A93C")
             style = Paint.Style.FILL
         }
-        private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFE08A")
-            style = Paint.Style.FILL
-        }
 
-        fun pulseFrame(fraction: Float, flash: Boolean, indeterminate: Boolean) {
+        fun advanceSweep(fraction: Float, cursor: Int, isExportStage: Boolean) {
             progressFraction = fraction.coerceIn(0f, 1f)
-            flashActive = flash
-            isIndeterminate = indeterminate
-            for (i in activeCells.indices) {
-                if (activeCells[i] > 0) activeCells[i]--
-                if (Random.nextInt(100) < 18) activeCells[i] = 4
+            isStreaming = true
+            isExportPipe = isExportStage
+            cursorIndex = cursor.coerceIn(0, cellEnergy.lastIndex)
+
+            for (i in cellEnergy.indices) {
+                cellEnergy[i] = (cellEnergy[i] * 0.72f).let { if (it < 0.04f) 0f else it }
+            }
+            for (offset in 0..3) {
+                val idx = (cursorIndex - offset + cellEnergy.size) % cellEnergy.size
+                cellEnergy[idx] = (1f - offset * 0.22f).coerceAtLeast(0.2f)
             }
             invalidate()
         }
@@ -885,18 +913,24 @@ class MainActivity : AppCompatActivity() {
         fun updateProgress(fraction: Float, hit: Boolean) {
             progressFraction = fraction.coerceIn(0f, 1f)
             lastHit = hit
-            isIndeterminate = false
-            flashActive = hit
+            if (hit && cursorIndex >= 0) {
+                cellEnergy[cursorIndex] = 1f
+            }
+            invalidate()
+        }
+
+        fun settle() {
+            isStreaming = false
+            isExportPipe = false
+            cursorIndex = -1
+            for (i in cellEnergy.indices) cellEnergy[i] = 0f
             invalidate()
         }
 
         fun reset() {
             progressFraction = 0f
             lastHit = false
-            isIndeterminate = false
-            flashActive = false
-            activeCells.fill(0)
-            invalidate()
+            settle()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -910,19 +944,18 @@ class MainActivity : AppCompatActivity() {
             val cellW = w / cols
             val cellH = h / rows
 
-            if (!isIndeterminate) {
-                val scannedW = w * progressFraction
-                canvas.drawRect(0f, 0f, scannedW, h, fillPaint)
-            }
+            val scannedW = w * progressFraction
+            canvas.drawRect(0f, 0f, scannedW, h, fillPaint)
 
             for (r in 0 until rows) {
                 for (c in 0 until cols) {
                     val idx = r * cols + c
-                    val strength = activeCells[idx]
-                    if (strength > 0) {
+                    val energy = cellEnergy[idx]
+                    if (energy > 0.05f) {
                         val left = c * cellW
                         val top = r * cellH
-                        val paint = if (flashActive && strength >= 3) flashPaint else cellPulsePaint
+                        val paint = if (idx == cursorIndex) headPaint else trailPaint
+                        paint.alpha = (energy * (if (isExportPipe) 150 else 210)).toInt().coerceIn(20, 235)
                         canvas.drawRect(left + 1f, top + 1f, left + cellW - 1f, top + cellH - 1f, paint)
                     }
                 }
@@ -932,10 +965,15 @@ class MainActivity : AppCompatActivity() {
             for (c in 1 until cols) canvas.drawLine(c * cellW, 0f, c * cellW, h, gridPaint)
             for (r in 1 until rows) canvas.drawLine(0f, r * cellH, w, r * cellH, gridPaint)
 
-            val markerX = w * progressFraction
-            if (markerX > 4f) {
-                val paint = if (flashActive || lastHit) hitPaint else cellPulsePaint
-                canvas.drawRect((markerX - 10f).coerceAtLeast(0f), 0f, markerX, h, paint)
+            if (isStreaming || lastHit) {
+                val markerX = if (isStreaming && cursorIndex >= 0) {
+                    ((cursorIndex % cols) + 1) * cellW
+                } else {
+                    scannedW
+                }
+                if (markerX > 4f) {
+                    canvas.drawRect((markerX - 6f).coerceAtLeast(0f), 0f, markerX, h, hitPaint)
+                }
             }
         }
     }
