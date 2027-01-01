@@ -98,75 +98,111 @@ class UsbScannerEngine(
             claimedInterface = iface
             activeInterface = iface
 
-            listener.onLog("OTG :: INTERFACE=${iface.id} EP_IN=0x${epIn.address.toString(16)} EP_OUT=0x${epOut.address.toString(16)}")
+            listener.onLog(
+                "OTG :: INTERFACE=${iface.id} EP_IN=0x${Integer.toHexString(epIn.address)} EP_OUT=0x${Integer.toHexString(epOut.address)}"
+            )
 
-            // 1. SCSI INQUIRY (best-effort log)
+            val maxLun = queryMaxLun(connection, iface, listener)
+            val lunCandidates = (0..maxLun).toList()
+
+            // Drain any stale bulk-in data before issuing SCSI commands
+            drainBulkIn(connection, epIn)
+
+            // 1. SCSI INQUIRY on LUN 0 (best-effort identity log)
             val inquiryBuf = ByteArray(36)
-            val inqResult = executeScsiRead(
+            val inqResult = executeScsiReadWithRecovery(
                 connection = connection,
                 epIn = epIn,
                 epOut = epOut,
+                lun = 0,
                 cdb = buildInquiryCdb(inquiryBuf.size),
                 expectedBytes = inquiryBuf.size,
                 outBuffer = inquiryBuf,
-                timeoutMs = 1500
+                timeoutMs = 1800,
+                listener = listener,
+                label = "INQUIRY"
             )
-            if (inqResult.status == CswStatus.PASSED) {
-                val vendor = String(inquiryBuf, 8, 8, Charsets.US_ASCII).trim()
-                val product = String(inquiryBuf, 16, 16, Charsets.US_ASCII).trim()
+            if (inqResult.status == CswStatus.PASSED && inqResult.transferredBytes >= 36) {
+                val vendor = sanitizeAscii(inquiryBuf, 8, 8)
+                val product = sanitizeAscii(inquiryBuf, 16, 16)
                 listener.onLog("SCSI :: INQUIRY -> $vendor $product")
             }
 
-            // 2. TEST UNIT READY with retry
-            var ready = false
-            for (attempt in 1..3) {
+            // Probe LUNs for a ready medium & valid READ CAPACITY (10)
+            var selectedLun = -1
+            var lastLba = 0L
+            var blockSize = 0
+            val capBuf = ByteArray(8)
+
+            for (lun in lunCandidates) {
                 currentCoroutineContext().ensureActive()
-                if (stopRequested.get()) break
-                val tur = executeScsiNoData(
+                if (stopRequested.get()) return@withContext
+
+                var ready = false
+                for (attempt in 1..3) {
+                    currentCoroutineContext().ensureActive()
+                    if (stopRequested.get()) return@withContext
+                    val tur = executeScsiNoDataWithRecovery(
+                        connection = connection,
+                        epIn = epIn,
+                        epOut = epOut,
+                        lun = lun,
+                        cdb = buildTestUnitReadyCdb(),
+                        timeoutMs = 1800,
+                        listener = listener,
+                        label = "TUR_L$lun"
+                    )
+                    if (tur.status == CswStatus.PASSED) {
+                        ready = true
+                        break
+                    }
+                    if (tur.status == CswStatus.FAILED) {
+                        probeRequestSense(connection, epIn, epOut, lun, listener)
+                    }
+                    Thread.sleep(160L)
+                }
+
+                if (!ready) {
+                    listener.onLog("SCSI :: TEST_UNIT_READY NOT READY (LUN=$lun) — ATTEMPTING CAPACITY PROBE")
+                }
+
+                val capResult = executeScsiReadWithRecovery(
                     connection = connection,
                     epIn = epIn,
                     epOut = epOut,
-                    cdb = buildTestUnitReadyCdb(),
-                    timeoutMs = 1500
+                    lun = lun,
+                    cdb = buildReadCapacity10Cdb(),
+                    expectedBytes = capBuf.size,
+                    outBuffer = capBuf,
+                    timeoutMs = 2500,
+                    listener = listener,
+                    label = "READ_CAP_L$lun"
                 )
-                if (tur.status == CswStatus.PASSED) {
-                    ready = true
-                    break
+
+                if (capResult.status == CswStatus.PASSED && capResult.transferredBytes >= 8) {
+                    val candLastLba = readUInt32Be(capBuf, 0).toLong() and 0xFFFFFFFFL
+                    val candBlockSize = (readUInt32Be(capBuf, 4).toLong() and 0xFFFFFFFFL).toInt()
+                    if (candBlockSize > 0 && candLastLba > 0L) {
+                        selectedLun = lun
+                        lastLba = candLastLba
+                        blockSize = candBlockSize
+                        break
+                    }
+                } else if (capResult.status == CswStatus.FAILED) {
+                    probeRequestSense(connection, epIn, epOut, lun, listener)
                 }
-                Thread.sleep(150L)
-            }
-            if (!ready && !stopRequested.get()) {
-                listener.onLog("SCSI :: TEST_UNIT_READY NOT READY — ATTEMPTING CAPACITY PROBE")
             }
 
-            // 3. READ CAPACITY (10)
-            val capBuf = ByteArray(8)
-            val capResult = executeScsiRead(
-                connection = connection,
-                epIn = epIn,
-                epOut = epOut,
-                cdb = buildReadCapacity10Cdb(),
-                expectedBytes = capBuf.size,
-                outBuffer = capBuf,
-                timeoutMs = 2000
-            )
-            if (capResult.status != CswStatus.PASSED || capResult.transferredBytes < 8) {
-                listener.onError("SCSI_READ_CAPACITY_FAILED (STATUS=${capResult.status})")
-                return@withContext
-            }
-
-            val lastLba = readUInt32Be(capBuf, 0).toLong() and 0xFFFFFFFFL
-            val blockSize = (readUInt32Be(capBuf, 4).toLong() and 0xFFFFFFFFL).toInt()
-            if (blockSize <= 0 || lastLba == 0L) {
-                listener.onError("INVALID_MEDIA_GEOMETRY (LBA=$lastLba, BLOCK=$blockSize)")
+            if (selectedLun < 0 || blockSize <= 0 || lastLba == 0L) {
+                listener.onError("SCSI_READ_CAPACITY_FAILED (STATUS=TRANSPORT_ERROR_OR_NO_MEDIA)")
                 return@withContext
             }
 
             val totalSectors = lastLba + 1L
-            listener.onLog("SCSI :: CAPACITY TOTAL_SECTORS=$totalSectors BLOCK_SIZE=${blockSize}B")
+            listener.onLog("SCSI :: CAPACITY LUN=$selectedLun TOTAL_SECTORS=$totalSectors BLOCK_SIZE=${blockSize}B")
 
-            // 4. Raw sequential sector read + carving
-            val sectorsPerChunk = (262144 / blockSize).coerceIn(1, 128) // up to 128KB per READ(10)
+            // 4. Raw sequential read-only sector scan + carving
+            val sectorsPerChunk = (262144 / blockSize).coerceIn(1, 128)
             val chunkBytes = sectorsPerChunk * blockSize
             val chunkBuf = ByteArray(chunkBytes)
 
@@ -187,19 +223,27 @@ class UsbScannerEngine(
                 val toReadSectors = remainingSectors.coerceAtMost(sectorsPerChunk.toLong()).toInt()
                 val expectedBytes = toReadSectors * blockSize
 
-                val readResult = executeScsiRead(
+                val readResult = executeScsiReadWithRecovery(
                     connection = connection,
                     epIn = epIn,
                     epOut = epOut,
+                    lun = selectedLun,
                     cdb = buildRead10Cdb(currentLba, toReadSectors),
                     expectedBytes = expectedBytes,
                     outBuffer = chunkBuf,
-                    timeoutMs = 5000
+                    timeoutMs = 5500,
+                    listener = listener,
+                    label = "READ10"
                 )
 
                 if (readResult.status != CswStatus.PASSED || readResult.transferredBytes < blockSize) {
                     consecutiveErrors++
-                    listener.onLog("SCSI_ERR :: LBA=$currentLba STATUS=${readResult.status} RESIDUE=${readResult.residue} RX=${readResult.transferredBytes}")
+                    listener.onLog(
+                        "SCSI_ERR :: LBA=$currentLba STATUS=${readResult.status} RESIDUE=${readResult.residue} RX=${readResult.transferredBytes}"
+                    )
+                    if (readResult.status == CswStatus.FAILED) {
+                        probeRequestSense(connection, epIn, epOut, selectedLun, listener)
+                    }
                     if (consecutiveErrors >= 5) {
                         listener.onError("TOO_MANY_SCSI_READ_ERRORS AT LBA=$currentLba")
                         return@withContext
@@ -214,10 +258,11 @@ class UsbScannerEngine(
                 val actualSectorsRead = (alignedBytes / blockSize).coerceAtLeast(1)
 
                 if (readResult.residue > 0) {
-                    listener.onLog("SCSI_WARN :: dCSWDataResidue=${readResult.residue} AT LBA=$currentLba (ALIGNED=$actualSectorsRead)")
+                    listener.onLog(
+                        "SCSI_WARN :: dCSWDataResidue=${readResult.residue} AT LBA=$currentLba (ALIGNED=$actualSectorsRead)"
+                    )
                 }
 
-                // Process sector by sector for exact LBA & offset reporting
                 for (s in 0 until actualSectorsRead) {
                     if (stopRequested.get()) break
                     val sectorLba = currentLba + s
@@ -255,7 +300,6 @@ class UsbScannerEngine(
                 }
             }
 
-            // Close any open carved file at EOF/stop
             activeCarve?.let { carve ->
                 finalizeCarve(carve, listener)?.let {
                     totalFound++
@@ -272,7 +316,6 @@ class UsbScannerEngine(
         } catch (e: Exception) {
             listener.onError("ENGINE_EXCEPTION: ${e.message ?: e.javaClass.simpleName}")
         } finally {
-            activeCarveCloseSafe()
             try {
                 claimedInterface?.let { connection?.releaseInterface(it) }
             } catch (_: Exception) {
@@ -288,8 +331,72 @@ class UsbScannerEngine(
         }
     }
 
-    private fun activeCarveCloseSafe() {
-        // Handled per-stream inside finalizeCarve; kept as structural guard.
+    private fun queryMaxLun(
+        connection: UsbDeviceConnection,
+        iface: UsbInterface,
+        listener: Listener
+    ): Int {
+        val buf = ByteArray(1)
+        // Class-specific GET_MAX_LUN (bmRequestType=0xA1, bRequest=0xFE)
+        val rc = connection.controlTransfer(0xA1, 0xFE, 0, iface.id, buf, buf.size, 1000)
+        return if (rc == 1) {
+            val maxLun = (buf[0].toInt() and 0xFF).coerceIn(0, 3)
+            listener.onLog("USB_BOT :: GET_MAX_LUN=$maxLun")
+            maxLun
+        } else {
+            0
+        }
+    }
+
+    private fun clearEndpointHalt(
+        connection: UsbDeviceConnection,
+        epIn: UsbEndpoint,
+        epOut: UsbEndpoint,
+        listener: Listener,
+        reason: String
+    ) {
+        val reqType = UsbConstants.USB_DIR_OUT or 0x00 or 0x02 // Standard, Endpoint recipient
+        val haltFeature = 0x00 // ENDPOINT_HALT
+        val rIn = connection.controlTransfer(reqType, 0x01, haltFeature, epIn.address, null, 0, 800)
+        val rOut = connection.controlTransfer(reqType, 0x01, haltFeature, epOut.address, null, 0, 800)
+        drainBulkIn(connection, epIn)
+        listener.onLog("USB_BOT :: CLEAR_HALT ($reason) IN=$rIn OUT=$rOut")
+    }
+
+    private fun drainBulkIn(connection: UsbDeviceConnection, epIn: UsbEndpoint) {
+        val tmp = ByteArray(epIn.maxPacketSize.coerceIn(64, 512))
+        for (i in 0 until 4) {
+            val n = connection.bulkTransfer(epIn, tmp, 0, tmp.size, 60)
+            if (n <= 0) break
+        }
+    }
+
+    private fun probeRequestSense(
+        connection: UsbDeviceConnection,
+        epIn: UsbEndpoint,
+        epOut: UsbEndpoint,
+        lun: Int,
+        listener: Listener
+    ) {
+        val senseBuf = ByteArray(18)
+        val res = executeScsiRead(
+            connection = connection,
+            epIn = epIn,
+            epOut = epOut,
+            lun = lun,
+            cdb = buildRequestSenseCdb(senseBuf.size),
+            expectedBytes = senseBuf.size,
+            outBuffer = senseBuf,
+            timeoutMs = 1500
+        )
+        if (res.status == CswStatus.PASSED && res.transferredBytes >= 13) {
+            val senseKey = senseBuf[2].toInt() and 0x0F
+            val asc = senseBuf[12].toInt() and 0xFF
+            val ascq = senseBuf[13].toInt() and 0xFF
+            listener.onLog(
+                String.format(Locale.US, "SCSI :: SENSE LUN=%d KEY=0x%X ASC=0x%02X ASCQ=0x%02X", lun, senseKey, asc, ascq)
+            )
+        }
     }
 
     private data class EndpointPair(
@@ -334,15 +441,50 @@ class UsbScannerEngine(
         val residue: Int
     )
 
+    private fun executeScsiNoDataWithRecovery(
+        connection: UsbDeviceConnection,
+        epIn: UsbEndpoint,
+        epOut: UsbEndpoint,
+        lun: Int,
+        cdb: ByteArray,
+        timeoutMs: Int,
+        listener: Listener,
+        label: String
+    ): ScsiResult {
+        val first = executeScsiNoData(connection, epIn, epOut, lun, cdb, timeoutMs)
+        if (first.status != CswStatus.TRANSPORT_ERROR || stopRequested.get()) return first
+        clearEndpointHalt(connection, epIn, epOut, listener, "$label/NODATA")
+        return executeScsiNoData(connection, epIn, epOut, lun, cdb, timeoutMs)
+    }
+
+    private fun executeScsiReadWithRecovery(
+        connection: UsbDeviceConnection,
+        epIn: UsbEndpoint,
+        epOut: UsbEndpoint,
+        lun: Int,
+        cdb: ByteArray,
+        expectedBytes: Int,
+        outBuffer: ByteArray,
+        timeoutMs: Int,
+        listener: Listener,
+        label: String
+    ): ScsiResult {
+        val first = executeScsiRead(connection, epIn, epOut, lun, cdb, expectedBytes, outBuffer, timeoutMs)
+        if (first.status != CswStatus.TRANSPORT_ERROR || stopRequested.get()) return first
+        clearEndpointHalt(connection, epIn, epOut, listener, "$label/READ")
+        return executeScsiRead(connection, epIn, epOut, lun, cdb, expectedBytes, outBuffer, timeoutMs)
+    }
+
     private fun executeScsiNoData(
         connection: UsbDeviceConnection,
         epIn: UsbEndpoint,
         epOut: UsbEndpoint,
+        lun: Int,
         cdb: ByteArray,
         timeoutMs: Int
     ): ScsiResult {
         val tag = tagCounter.getAndIncrement()
-        val cbw = buildCbw(tag = tag, dataTransferLength = 0, flags = 0x00, cdb = cdb)
+        val cbw = buildCbw(tag = tag, dataTransferLength = 0, flags = 0x00, lun = lun, cdb = cdb)
         if (!bulkTransferAllOut(connection, epOut, cbw, timeoutMs)) {
             return ScsiResult(CswStatus.TRANSPORT_ERROR, 0, 0)
         }
@@ -353,13 +495,14 @@ class UsbScannerEngine(
         connection: UsbDeviceConnection,
         epIn: UsbEndpoint,
         epOut: UsbEndpoint,
+        lun: Int,
         cdb: ByteArray,
         expectedBytes: Int,
         outBuffer: ByteArray,
         timeoutMs: Int
     ): ScsiResult {
         val tag = tagCounter.getAndIncrement()
-        val cbw = buildCbw(tag = tag, dataTransferLength = expectedBytes, flags = 0x80, cdb = cdb)
+        val cbw = buildCbw(tag = tag, dataTransferLength = expectedBytes, flags = 0x80, lun = lun, cdb = cdb)
         if (!bulkTransferAllOut(connection, epOut, cbw, timeoutMs)) {
             return ScsiResult(CswStatus.TRANSPORT_ERROR, 0, expectedBytes)
         }
@@ -405,7 +548,7 @@ class UsbScannerEngine(
             } else {
                 retries++
                 if (retries >= 3) return false
-                Thread.sleep(20L)
+                Thread.sleep(25L)
             }
         }
         return offset == data.size
@@ -421,26 +564,26 @@ class UsbScannerEngine(
         var offset = 0
         var zeroOrShortRetries = 0
         val target = maxLength.coerceAtMost(buffer.size)
+        val packetSize = epIn.maxPacketSize.coerceAtLeast(1)
         while (offset < target && !stopRequested.get()) {
             val remaining = target - offset
             val read = connection.bulkTransfer(epIn, buffer, offset, remaining, timeoutMs)
             if (read > 0) {
                 offset += read
                 zeroOrShortRetries = 0
-                if (read < remaining && read % epIn.maxPacketSize != 0) {
-                    // Short packet indicates device ended data phase early.
+                if (read < remaining && read % packetSize != 0) {
                     break
                 }
             } else if (read == 0) {
                 zeroOrShortRetries++
                 if (zeroOrShortRetries >= 3) break
-                Thread.sleep(15L)
+                Thread.sleep(20L)
             } else {
                 zeroOrShortRetries++
                 if (zeroOrShortRetries >= 2) {
                     return if (offset > 0) offset else -1
                 }
-                Thread.sleep(20L)
+                Thread.sleep(25L)
             }
         }
         return offset
@@ -478,14 +621,14 @@ class UsbScannerEngine(
         return ScsiResult(status, (expectedDataLength - clampedResidue).coerceAtLeast(0), clampedResidue)
     }
 
-    private fun buildCbw(tag: Int, dataTransferLength: Int, flags: Int, cdb: ByteArray): ByteArray {
+    private fun buildCbw(tag: Int, dataTransferLength: Int, flags: Int, lun: Int, cdb: ByteArray): ByteArray {
         val cbw = ByteArray(31)
         val bb = ByteBuffer.wrap(cbw).order(ByteOrder.LITTLE_ENDIAN)
         bb.putInt(0x43425355) // "USBC"
         bb.putInt(tag)
         bb.putInt(dataTransferLength)
         bb.put(flags.toByte())
-        bb.put(0.toByte()) // LUN
+        bb.put((lun and 0x0F).toByte())
         bb.put(cdb.size.coerceAtMost(16).toByte())
         System.arraycopy(cdb, 0, cbw, 15, cdb.size.coerceAtMost(16))
         return cbw
@@ -497,6 +640,10 @@ class UsbScannerEngine(
 
     private fun buildTestUnitReadyCdb(): ByteArray = byteArrayOf(
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    )
+
+    private fun buildRequestSenseCdb(allocLen: Int): ByteArray = byteArrayOf(
+        0x03, 0x00, 0x00, 0x00, allocLen.toByte(), 0x00
     )
 
     private fun buildReadCapacity10Cdb(): ByteArray = byteArrayOf(
@@ -521,6 +668,15 @@ class UsbScannerEngine(
             ((buf[offset + 1].toInt() and 0xFF) shl 16) or
             ((buf[offset + 2].toInt() and 0xFF) shl 8) or
             (buf[offset + 3].toInt() and 0xFF)
+
+    private fun sanitizeAscii(buf: ByteArray, offset: Int, len: Int): String {
+        val sb = StringBuilder(len)
+        for (i in offset until (offset + len).coerceAtMost(buf.size)) {
+            val c = buf[i].toInt() and 0xFF
+            if (c in 0x20..0x7E) sb.append(c.toChar())
+        }
+        return sb.toString().trim()
+    }
 
     private data class ActiveCarve(
         val ext: String,
