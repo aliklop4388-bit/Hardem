@@ -71,7 +71,9 @@ class MainActivity : AppCompatActivity() {
     private var isExporting = false
     private var pulseTick = 0L
 
+    private var lastSessionMode: String = "NONE" // "OTG" | "SAF" | "NONE"
     private var lastSafSummary: LocalFolderScanner.ScanSummary? = null
+    private val recoveredOtgFiles = mutableListOf<UsbScannerEngine.RecoveredFile>()
 
     private val prefs by lazy {
         getSharedPreferences("hardem_saf_prefs", Context.MODE_PRIVATE)
@@ -471,6 +473,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runSafScan(treeUri: Uri) {
+        lastSessionMode = "SAF"
+        recoveredOtgFiles.clear()
         isSafScanning = true
         btnSafScan.text = "جاري الفحص..."
         jpgCount = 0
@@ -580,6 +584,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun beginScanInternal(device: UsbDevice) {
         if (isScanning) return
+        lastSessionMode = "OTG"
+        lastSafSummary = null
+        recoveredOtgFiles.clear()
         jpgCount = 0
         pngCount = 0
         pdfCount = 0
@@ -621,6 +628,7 @@ class MainActivity : AppCompatActivity() {
 
                     override fun onFileRecovered(item: UsbScannerEngine.RecoveredFile) {
                         runOnUiThread {
+                            recoveredOtgFiles.add(item)
                             when (item.ext.lowercase(Locale.US)) {
                                 "jpg", "jpeg" -> jpgCount++
                                 "png" -> pngCount++
@@ -676,17 +684,22 @@ class MainActivity : AppCompatActivity() {
         scannerEngine = null
         isScanning = false
         btnStartScan.text = "المسح الخام ▶"
-        tvStatus.text = statusText
-        setLiveTranslation(liveMsg)
-        appendLog(logMsg)
+        if (!isFinishing && !isDestroyed) {
+            tvStatus.text = statusText
+            setLiveTranslation(liveMsg)
+            appendLog(logMsg)
+        }
     }
 
     private fun exportSessionSummary() {
         if (isExporting) return
         isExporting = true
+        val mode = lastSessionMode
         val snapshotLogs = logLines.toList()
-        val snapshotSaf = lastSafSummary
-        val syncedCounts = if (snapshotSaf != null) {
+        val snapshotSaf = if (mode == "SAF") lastSafSummary else null
+        val snapshotOtg = if (mode == "OTG") recoveredOtgFiles.toList() else emptyList()
+
+        val syncedCounts = if (mode == "SAF" && snapshotSaf != null) {
             var j = 0; var p = 0; var m = 0; var d = 0; var z = 0
             snapshotSaf.artifacts.forEach { item ->
                 when (item.relativePath.substringAfterLast('.', "").lowercase(Locale.US)) {
@@ -714,9 +727,16 @@ class MainActivity : AppCompatActivity() {
                     val report = File(vaultDir, "session_summary.txt")
                     val content = buildString {
                         appendLine("HARDEM FORENSIC SESSION SUMMARY")
+                        appendLine("MODE: $mode")
                         appendLine("OUTPUT_DIR: $outPath")
                         appendLine("COUNTS: $syncedCounts")
-                        if (snapshotSaf != null) {
+                        if (mode == "OTG") {
+                            appendLine("OTG_RECOVERED_COUNT: ${snapshotOtg.size}")
+                            appendLine("--- OTG CARVED FILES ---")
+                            snapshotOtg.forEach { item ->
+                                appendLine("${item.name} | ${item.ext} | LBA=${item.sector} | ${item.offsetHex} | ${item.sizeBytes}B")
+                            }
+                        } else if (mode == "SAF" && snapshotSaf != null) {
                             appendLine("SAF_TREE: ${snapshotSaf.treeUri}")
                             appendLine("SAF_FILES: ${snapshotSaf.fileCount}")
                             appendLine("SAF_SKIPPED: ${snapshotSaf.skippedCount}")
