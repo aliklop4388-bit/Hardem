@@ -714,6 +714,30 @@ class MainActivity : AppCompatActivity() {
         } else {
             "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
         }
+
+        val safExtLine: String? = if (mode == "SAF" && snapshotSaf != null) {
+            val extCounts = LinkedHashMap<String, Int>()
+            var zeroByteSaf = 0
+            snapshotSaf.artifacts.forEach { item ->
+                val lower = item.relativePath.lowercase(Locale.US)
+                if (item.sizeBytes == 0L) zeroByteSaf++
+                val key = when {
+                    lower.contains(".crypt14") -> "CRYPT14"
+                    lower.endsWith(".opus") -> "OPUS"
+                    lower.endsWith(".webp") -> "WEBP"
+                    lower.contains(".tmp") -> "TEMP"
+                    lower.endsWith(".bizprofile") || lower.endsWith(".thumbnail") -> "PROFILE_CACHE"
+                    else -> lower.substringAfterLast('.', "OTHER").uppercase(Locale.US)
+                }
+                extCounts[key] = (extCounts[key] ?: 0) + 1
+            }
+            val topExts = listOf("WEBP", "OPUS", "CRYPT14", "TEMP", "PROFILE_CACHE")
+                .joinToString(" ") { "$it=${extCounts[it] ?: 0}" }
+            "SAF_EXT_COUNTS: $topExts ZERO_BYTE=$zeroByteSaf"
+        } else {
+            null
+        }
+
         val vaultDir = vaultFolder
         val outPath = outputFolder.absolutePath
 
@@ -741,6 +765,7 @@ class MainActivity : AppCompatActivity() {
                             appendLine("SAF_FILES: ${snapshotSaf.fileCount}")
                             appendLine("SAF_SKIPPED: ${snapshotSaf.skippedCount}")
                             appendLine("SAF_TOTAL_BYTES: ${snapshotSaf.totalBytes}")
+                            if (safExtLine != null) appendLine(safExtLine)
                             appendLine("SAF_CHAIN_SHA256: ${snapshotSaf.chainDigestSha256}")
                             snapshotSaf.limitations.forEach { appendLine("SAF_LIMITATION: $it") }
                             appendLine("--- SAF ARTIFACTS ---")
