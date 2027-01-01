@@ -79,10 +79,11 @@ object LocalFolderScanner {
             }
 
             val sorted = children.sortedBy { it.name?.lowercase(Locale.US) ?: "" }
-            for (child in sorted) {
-                val name = child.name ?: run {
+            sorted.forEach { child ->
+                val name = child.name
+                if (name == null) {
                     skippedCount++
-                    continue
+                    return@forEach
                 }
                 val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
                 when {
@@ -92,7 +93,7 @@ object LocalFolderScanner {
                         val digestResult = computeFileDigestAndSize(context, uri, child.length())
                         if (digestResult == null) {
                             skippedCount++
-                            continue
+                            return@forEach
                         }
                         val (sizeBytes, sha256) = digestResult
                         val category = classifyArtifact(relPath, sizeBytes, sha256)
