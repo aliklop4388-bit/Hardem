@@ -10,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
@@ -52,11 +53,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvMetrics: TextView
     private lateinit var tvClusters: TextView
     private lateinit var tvLogStream: TextView
+    private lateinit var tvExportPill: TextView
     private lateinit var logScrollView: ScrollView
     private lateinit var sectorMapView: SectorTopographyView
     private lateinit var btnStartScan: TextView
     private lateinit var btnSafScan: TextView
     private lateinit var btnExport: TextView
+
+    private lateinit var tvSafCount: TextView
+    private lateinit var tvSafMeta: TextView
+    private lateinit var tvCarvedCount: TextView
+    private lateinit var tvCarvedMeta: TextView
+    private lateinit var tvCacheCount: TextView
+    private lateinit var tvCacheMeta: TextView
 
     private val logLines = LinkedList<String>()
     private val maxLogLines = 36
@@ -66,12 +75,13 @@ class MainActivity : AppCompatActivity() {
     private var pdfCount = 0
     private var mp4Count = 0
     private var zipCount = 0
+    private var cacheExcludedCount = 0
     private var isScanning = false
     private var isSafScanning = false
     private var isExporting = false
     private var pulseTick = 0L
 
-    private var lastSessionMode: String = "NONE" // "OTG" | "SAF" | "NONE"
+    private var lastSessionMode: String = "NONE"
     private var lastSafSummary: LocalFolderScanner.ScanSummary? = null
     private val recoveredOtgFiles = mutableListOf<UsbScannerEngine.RecoveredFile>()
 
@@ -125,7 +135,7 @@ class MainActivity : AppCompatActivity() {
                     if (granted && device != null) {
                         activeDevice = device
                         val label = device.productName ?: device.deviceName
-                        tvStatus.text = "USB OTG :: CONNECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
+                        tvStatus.text = "USB OTG :: CONNECTED ($label)"
                         setLiveTranslation("تم منح صلاحية USB — جاهز لقراءة القطاعات")
                         appendLog("USB_HOST :: PERMISSION GRANTED -> ${device.deviceName}")
                         beginScanInternal(device)
@@ -146,7 +156,7 @@ class MainActivity : AppCompatActivity() {
                         activeDevice = null
                         stopScanInternal(
                             "USB_HOST :: TARGET MEDIA REMOVED",
-                            "USB OTG :: DISCONNECTED\nSTATUS: WAITING FOR TARGET MEDIA",
+                            "USB OTG :: NO DEVICE ATTACHED (لا يوجد جهاز موصل)",
                             "تم فصل وسيط USB — الفحص متوقف"
                         )
                     }
@@ -187,10 +197,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildForensicLayout(): View {
         val bgObsidian = Color.parseColor("#050608")
-        val dividerColor = Color.parseColor("#232830")
+        val cardBg = Color.parseColor("#0D1218")
+        val cardBorder = Color.parseColor("#232B36")
         val textTungsten = Color.parseColor("#D8DEE6")
-        val textMuted = Color.parseColor("#6E7785")
+        val textMuted = Color.parseColor("#7A8594")
         val amberGold = Color.parseColor("#E5A93C")
+        val dimAmberBg = Color.parseColor("#1B160C")
+        val dimAmberBorder = Color.parseColor("#4D3914")
+        val okGreen = Color.parseColor("#22C55E")
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -199,29 +213,51 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setPadding(dp(14), dp(14), dp(14), dp(10))
+            setPadding(dp(12), dp(12), dp(12), dp(10))
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(10))
+            setPadding(0, dp(2), 0, dp(10))
         }
+
+        val serialBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val tvSerial = TextView(this).apply {
+            text = "SYS.HARDEM // READ-ONLY LOCK\nFORENSIC SECTOR CARVER • v2.1"
+            setTextColor(textMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+
+        val tvSecure = TextView(this).apply {
+            text = "• SECURE"
+            setTextColor(amberGold)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.MONOSPACE
+            setPadding(0, dp(2), 0, 0)
+        }
+
+        serialBox.addView(tvSerial)
+        serialBox.addView(tvSecure)
 
         val brandBox = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(14)
-            }
+            )
         }
 
         val tvFingerprintBackdrop = TextView(this).apply {
             text = "FP"
             setTextColor(amberGold)
             alpha = 0.16f
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 38f)
             gravity = Gravity.CENTER
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -236,7 +272,6 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(2), dp(6), dp(2))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -247,83 +282,186 @@ class MainActivity : AppCompatActivity() {
         brandBox.addView(tvFingerprintBackdrop)
         brandBox.addView(tvBrand)
 
-        val tvSerial = TextView(this).apply {
-            text = "SYS.HARDEM //\nREAD-ONLY LOCK //\nFORENSIC SECTOR CARVER"
-            setTextColor(textMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.MONOSPACE
-            setLineSpacing(dp(1).toFloat(), 1f)
+        header.addView(serialBox)
+        header.addView(brandBox)
+        root.addView(header)
+
+        val cardsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
         }
 
-        header.addView(brandBox)
-        header.addView(tvSerial)
-        root.addView(header)
-        root.addView(hairline(dividerColor))
+        fun makeCard(titleAr: String, titleEn: String, marginEndDp: Int): Triple<LinearLayout, TextView, TextView> {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBox(cardBg, cardBorder, dp(10))
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(marginEndDp)
+                }
+            }
+            val tvTitleAr = TextView(this).apply {
+                text = titleAr
+                setTextColor(textTungsten)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val tvTitleEn = TextView(this).apply {
+                text = titleEn
+                setTextColor(textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+                typeface = Typeface.MONOSPACE
+            }
+            val tvCount = TextView(this).apply {
+                text = "0"
+                setTextColor(textTungsten)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(0, dp(4), 0, dp(2))
+            }
+            val tvMeta = TextView(this).apply {
+                text = "—"
+                setTextColor(textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                typeface = Typeface.MONOSPACE
+            }
+            card.addView(tvTitleAr)
+            card.addView(tvTitleEn)
+            card.addView(tvCount)
+            card.addView(tvMeta)
+            return Triple(card, tvCount, tvMeta)
+        }
+
+        val (safCard, safCountView, safMetaView) = makeCard("جرد SAF", "SAF INVENTORY", 6)
+        tvSafCount = safCountView
+        tvSafMeta = safMetaView.apply {
+            setTextColor(okGreen)
+            text = "SHA-256: READY"
+        }
+
+        val (carvedCard, carvedCountView, carvedMetaView) = makeCard("الملفات المستخرجة", "CARVED FILES", 6)
+        tvCarvedCount = carvedCountView.apply { setTextColor(amberGold) }
+        tvCarvedMeta = carvedMetaView.apply { text = "JPG: 0 | PNG: 0" }
+
+        val (cacheCard, cacheCountView, cacheMetaView) = makeCard("الكاش والمعاينات", "CACHE / EXCLUDED", 0)
+        tvCacheCount = cacheCountView.apply { setTextColor(textMuted) }
+        tvCacheMeta = cacheMetaView.apply { text = "مستبعد من الاستعادة" }
+
+        cardsRow.addView(safCard)
+        cardsRow.addView(carvedCard)
+        cardsRow.addView(cacheCard)
+        root.addView(cardsRow)
 
         tvStatus = TextView(this).apply {
-            text = "USB OTG :: SCANNING BUS...\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
-            setTextColor(textTungsten)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            text = "USB OTG :: NO DEVICE ATTACHED (لا يوجد جهاز موصل)"
+            setTextColor(Color.parseColor("#C79A43"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
-            setPadding(0, dp(10), 0, dp(3))
+            gravity = Gravity.CENTER
+            background = roundedBox(dimAmberBg, dimAmberBorder, dp(8))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
         }
         root.addView(tvStatus)
 
-        tvLiveStage = TextView(this).apply {
-            text = "الترجمة الحية: في وضع الاستعداد — اختر فحص SAF أو المسح الخام"
-            setTextColor(Color.parseColor("#9DB0C4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setBackgroundColor(Color.parseColor("#0D1218"))
-            setPadding(dp(8), dp(5), dp(8), dp(5))
+        val matrixPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(cardBg, cardBorder, dp(10))
+            setPadding(dp(10), dp(9), dp(10), dp(9))
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(2)
-                bottomMargin = dp(6)
+                bottomMargin = dp(8)
             }
         }
-        root.addView(tvLiveStage)
 
         tvMetrics = TextView(this).apply {
             text = "[ RATE: 0.0 MB/s ]  [ BLOCK: 512B ]  [ PROGRESS: 0% ]"
             setTextColor(amberGold)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, dp(8))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(6))
         }
-        root.addView(tvMetrics)
+        matrixPanel.addView(tvMetrics)
+
+        tvLiveStage = TextView(this).apply {
+            text = "الترجمة الحية: في وضع الاستعداد — اختر فحص SAF أو المسح الخام"
+            setTextColor(Color.parseColor("#D6B672"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            background = roundedBox(dimAmberBg, dimAmberBorder, dp(6))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        matrixPanel.addView(tvLiveStage)
 
         sectorMapView = SectorTopographyView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(190)
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(136)
             )
         }
-        root.addView(sectorMapView)
+        matrixPanel.addView(sectorMapView)
 
         tvClusters = TextView(this).apply {
             text = "[ JPG: 0 ]  [ PNG: 0 ]  [ MP4: 0 ]  [ PDF: 0 ]  [ ZIP: 0 ]"
-            setTextColor(textTungsten)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(amberGold)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(8), 0, 0)
         }
-        root.addView(tvClusters)
-        root.addView(hairline(dividerColor))
+        matrixPanel.addView(tvClusters)
+        root.addView(matrixPanel)
+
+        val logPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(cardBg, cardBorder, dp(10))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+
+        val tvLogTitle = TextView(this).apply {
+            text = "--- AUDIT & FORENSIC LOG ---"
+            setTextColor(textMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, 0, dp(4))
+        }
+        logPanel.addView(tvLogTitle)
 
         logScrollView = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
-            setPadding(0, dp(8), 0, dp(8))
         }
 
         tvLogStream = TextView(this).apply {
-            text = "0x00000000 :: SYS.HARDEM READY // USB OTG & SAF CHAIN ENABLED...\n"
+            text = "0x00000000 :: SYS.HARDEM READY // USB OTG & SAF CHAIN ENABLED\n"
             setTextColor(Color.parseColor("#B6C0CC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
@@ -331,35 +469,53 @@ class MainActivity : AppCompatActivity() {
         }
 
         logScrollView.addView(tvLogStream)
-        root.addView(logScrollView)
-        root.addView(hairline(dividerColor))
+        logPanel.addView(logScrollView)
+        root.addView(logPanel)
+
+        tvExportPill = TextView(this).apply {
+            text = "تم التصدير: Download/Hardem_Exports"
+            setTextColor(textTungsten)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            background = roundedBox(cardBg, cardBorder, dp(16))
+            setPadding(dp(14), dp(5), dp(14), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            }
+        }
+        root.addView(tvExportPill)
 
         val btnBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(48)
             )
         }
 
-        btnStartScan = TextView(this).apply {
-            text = "المسح الخام ▶"
-            setTextColor(bgObsidian)
-            setBackgroundColor(amberGold)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        btnExport = TextView(this).apply {
+            text = "تصدير السجل"
+            setTextColor(textTungsten)
+            background = roundedBox(cardBg, cardBorder, dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                 marginEnd = dp(6)
             }
-            setOnClickListener { onScanButtonClicked() }
+            setOnClickListener { exportSessionSummary() }
         }
 
         btnSafScan = TextView(this).apply {
             text = "فحص SAF"
             setTextColor(amberGold)
-            setBackgroundColor(Color.parseColor("#1D1911"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            background = roundedBox(dimAmberBg, dimAmberBorder, dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
@@ -368,23 +524,31 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { launchSafFolderPicker() }
         }
 
-        btnExport = TextView(this).apply {
-            text = "تصدير السجل"
-            setTextColor(textTungsten)
-            setBackgroundColor(Color.parseColor("#141920"))
+        btnStartScan = TextView(this).apply {
+            text = "⚡ المسح الخام"
+            setTextColor(bgObsidian)
+            background = roundedBox(amberGold, amberGold, dp(8))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-            setOnClickListener { exportSessionSummary() }
+            setOnClickListener { onScanButtonClicked() }
         }
 
-        btnBar.addView(btnStartScan)
-        btnBar.addView(btnSafScan)
         btnBar.addView(btnExport)
+        btnBar.addView(btnSafScan)
+        btnBar.addView(btnStartScan)
         root.addView(btnBar)
 
         return root
+    }
+
+    private fun updateSummaryCards() {
+        val carvedTotal = jpgCount + pngCount
+        tvCarvedCount.text = carvedTotal.toString()
+        tvCarvedMeta.text = "JPG: $jpgCount | PNG: $pngCount"
+        tvCacheCount.text = cacheExcludedCount.toString()
+        tvCacheMeta.text = "مستبعد من الاستعادة"
     }
 
     private fun startTelemetryPulse(mode: String) {
@@ -392,7 +556,6 @@ class MainActivity : AppCompatActivity() {
         pulseTick = 0L
         val amberGold = Color.parseColor("#E5A93C")
         val brightGold = Color.parseColor("#F4C76A")
-        val textTungsten = Color.parseColor("#D8DEE6")
 
         telemetryPulseJob = lifecycleScope.launch {
             while (isActive && (isSafScanning || isScanning || isExporting)) {
@@ -436,7 +599,6 @@ class MainActivity : AppCompatActivity() {
                 delay(160L)
             }
             tvMetrics.setTextColor(amberGold)
-            tvClusters.setTextColor(textTungsten)
         }
     }
 
@@ -448,7 +610,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun flashClustersOnHit() {
         val highlight = Color.parseColor("#F4C76A")
-        val normal = Color.parseColor("#D8DEE6")
+        val normal = Color.parseColor("#E5A93C")
         tvClusters.setTextColor(highlight)
         tvClusters.postDelayed({
             if (!isFinishing && !isDestroyed) {
@@ -482,7 +644,9 @@ class MainActivity : AppCompatActivity() {
         pdfCount = 0
         mp4Count = 0
         zipCount = 0
+        cacheExcludedCount = 0
         updateClustersText()
+        updateSummaryCards()
         sectorMapView.reset()
         startTelemetryPulse("SAF")
         appendLog("SAF :: SCAN STARTED -> $treeUri")
@@ -497,23 +661,34 @@ class MainActivity : AppCompatActivity() {
             btnSafScan.text = "فحص SAF"
             result.onSuccess { summary ->
                 lastSafSummary = summary
+                var cached = 0
                 summary.artifacts.forEach { item ->
-                    val ext = item.relativePath.substringAfterLast('.', "").lowercase(Locale.US)
-                    when (ext) {
-                        "jpg", "jpeg" -> jpgCount++
-                        "png" -> pngCount++
-                        "pdf" -> pdfCount++
-                        "mp4" -> mp4Count++
-                        "zip" -> zipCount++
+                    val lower = item.relativePath.lowercase(Locale.US)
+                    if (lower.endsWith(".bizprofile") || lower.endsWith(".thumbnail") || lower.contains("/status_")) {
+                        cached++
+                    } else {
+                        when (lower.substringAfterLast('.', "")) {
+                            "jpg", "jpeg" -> jpgCount++
+                            "png" -> pngCount++
+                            "pdf" -> pdfCount++
+                            "mp4" -> mp4Count++
+                            "zip" -> zipCount++
+                        }
                     }
                 }
+                cacheExcludedCount = cached
                 updateClustersText()
+                updateSummaryCards()
                 flashClustersOnHit()
                 sectorMapView.updateProgress(1f, summary.fileCount > 0)
+
+                val mb = summary.totalBytes / (1024.0 * 1024.0)
+                tvSafCount.text = summary.fileCount.toString()
+                tvSafMeta.text = String.format(Locale.US, "%.2f MB • SHA-256 OK", mb)
+
                 tvMetrics.text = "[ SAF FILES: ${summary.fileCount} ]  [ SKIP: ${summary.skippedCount} ]  [ CHAIN: OK ]"
-                tvStatus.text = "SAF :: VERIFIED (${summary.fileCount} FILES, ${summary.totalBytes} B)\nCHAIN_SHA256: ${summary.chainDigestSha256.take(16)}..."
                 setLiveTranslation("اكتمل فحص ${summary.fileCount} ملفاً — السلسلة موثقة")
-                appendLog("SAF :: FILES=${summary.fileCount} SKIP=${summary.skippedCount} CHAIN=${summary.chainDigestSha256}")
+                appendLog("SAF :: FILES=${summary.fileCount} CACHE_EXCLUDED=$cached SKIP=${summary.skippedCount} CHAIN=${summary.chainDigestSha256}")
             }.onFailure { err ->
                 sectorMapView.reset()
                 setLiveTranslation("تعذر إتمام الفحص — راجع السجل")
@@ -541,12 +716,12 @@ class MainActivity : AppCompatActivity() {
         val device = usbManager.deviceList.values.firstOrNull()
         activeDevice = device
         if (device == null) {
-            tvStatus.text = "USB OTG :: NO DEVICE\nSTATUS: WAITING FOR TARGET MEDIA"
+            tvStatus.text = "USB OTG :: NO DEVICE ATTACHED (لا يوجد جهاز موصل)"
             setLiveTranslation("لا يوجد جهاز USB موصول — فحص SAF متاح")
             return
         }
         val label = device.productName ?: device.deviceName
-        tvStatus.text = "USB OTG :: DETECTED :: $label\nSTATUS: HARDWARE READ-ONLY [LOCK_ACTIVE_WRITE_BLOCK]"
+        tvStatus.text = "USB OTG :: DETECTED ($label)"
         setLiveTranslation("تم اكتشاف وسيط USB ($label) بوضع قراءة فقط")
         appendLog("USB_HOST :: DEVICE FOUND -> ${device.deviceName}")
     }
@@ -592,7 +767,9 @@ class MainActivity : AppCompatActivity() {
         pdfCount = 0
         mp4Count = 0
         zipCount = 0
+        cacheExcludedCount = 0
         updateClustersText()
+        updateSummaryCards()
         sectorMapView.reset()
 
         val engine = UsbScannerEngine(usbManager, outputFolder)
@@ -637,6 +814,7 @@ class MainActivity : AppCompatActivity() {
                                 "zip" -> zipCount++
                             }
                             updateClustersText()
+                            updateSummaryCards()
                             flashClustersOnHit()
                             setLiveTranslation("التقاط ملف ${item.ext.uppercase(Locale.US)} خام")
                             sectorMapView.updateProgress(sectorMapView.progressFraction, true)
@@ -648,7 +826,7 @@ class MainActivity : AppCompatActivity() {
                             stopTelemetryPulse()
                             isScanning = false
                             scannerEngine = null
-                            btnStartScan.text = "المسح الخام ▶"
+                            btnStartScan.text = "⚡ المسح الخام"
                             setLiveTranslation("اكتمل المسح الخام — الملفات المستخرجة: $totalFound")
                             appendLog("SCAN :: FINISHED (TOTAL=$totalFound)")
                         }
@@ -659,7 +837,7 @@ class MainActivity : AppCompatActivity() {
                             stopTelemetryPulse()
                             isScanning = false
                             scannerEngine = null
-                            btnStartScan.text = "المسح الخام ▶"
+                            btnStartScan.text = "⚡ المسح الخام"
                             setLiveTranslation("خطأ أثناء المسح الخام — راجع السجل")
                             appendLog("ERR :: $message")
                         }
@@ -671,7 +849,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 stopTelemetryPulse()
                 isScanning = false
-                btnStartScan.text = "المسح الخام ▶"
+                btnStartScan.text = "⚡ المسح الخام"
             }
         }
     }
@@ -683,7 +861,7 @@ class MainActivity : AppCompatActivity() {
         scannerEngine?.stop()
         scannerEngine = null
         isScanning = false
-        btnStartScan.text = "المسح الخام ▶"
+        btnStartScan.text = "⚡ المسح الخام"
         if (!isFinishing && !isDestroyed) {
             tvStatus.text = statusText
             setLiveTranslation(liveMsg)
@@ -702,40 +880,20 @@ class MainActivity : AppCompatActivity() {
         val syncedCounts = if (mode == "SAF" && snapshotSaf != null) {
             var j = 0; var p = 0; var m = 0; var d = 0; var z = 0
             snapshotSaf.artifacts.forEach { item ->
-                when (item.relativePath.substringAfterLast('.', "").lowercase(Locale.US)) {
-                    "jpg", "jpeg" -> j++
-                    "png" -> p++
-                    "mp4" -> m++
-                    "pdf" -> d++
-                    "zip" -> z++
+                val lower = item.relativePath.lowercase(Locale.US)
+                if (!lower.endsWith(".bizprofile") && !lower.endsWith(".thumbnail") && !lower.contains("/status_")) {
+                    when (lower.substringAfterLast('.', "")) {
+                        "jpg", "jpeg" -> j++
+                        "png" -> p++
+                        "mp4" -> m++
+                        "pdf" -> d++
+                        "zip" -> z++
+                    }
                 }
             }
             "JPG=$j PNG=$p MP4=$m PDF=$d ZIP=$z"
         } else {
             "JPG=$jpgCount PNG=$pngCount MP4=$mp4Count PDF=$pdfCount ZIP=$zipCount"
-        }
-
-        val safExtLine: String? = if (mode == "SAF" && snapshotSaf != null) {
-            val extCounts = LinkedHashMap<String, Int>()
-            var zeroByteSaf = 0
-            snapshotSaf.artifacts.forEach { item ->
-                val lower = item.relativePath.lowercase(Locale.US)
-                if (item.sizeBytes == 0L) zeroByteSaf++
-                val key = when {
-                    lower.contains(".crypt14") -> "CRYPT14"
-                    lower.endsWith(".opus") -> "OPUS"
-                    lower.endsWith(".webp") -> "WEBP"
-                    lower.contains(".tmp") -> "TEMP"
-                    lower.endsWith(".bizprofile") || lower.endsWith(".thumbnail") -> "PROFILE_CACHE"
-                    else -> lower.substringAfterLast('.', "OTHER").uppercase(Locale.US)
-                }
-                extCounts[key] = (extCounts[key] ?: 0) + 1
-            }
-            val topExts = listOf("WEBP", "OPUS", "CRYPT14", "TEMP", "PROFILE_CACHE")
-                .joinToString(" ") { "$it=${extCounts[it] ?: 0}" }
-            "SAF_EXT_COUNTS: $topExts ZERO_BYTE=$zeroByteSaf"
-        } else {
-            null
         }
 
         val vaultDir = vaultFolder
@@ -754,6 +912,7 @@ class MainActivity : AppCompatActivity() {
                         appendLine("MODE: $mode")
                         appendLine("OUTPUT_DIR: $outPath")
                         appendLine("COUNTS: $syncedCounts")
+                        appendLine("EXCLUDED_CACHE_COUNT: $cacheExcludedCount")
                         if (mode == "OTG") {
                             appendLine("OTG_RECOVERED_COUNT: ${snapshotOtg.size}")
                             appendLine("--- OTG CARVED FILES ---")
@@ -765,7 +924,6 @@ class MainActivity : AppCompatActivity() {
                             appendLine("SAF_FILES: ${snapshotSaf.fileCount}")
                             appendLine("SAF_SKIPPED: ${snapshotSaf.skippedCount}")
                             appendLine("SAF_TOTAL_BYTES: ${snapshotSaf.totalBytes}")
-                            if (safExtLine != null) appendLine(safExtLine)
                             appendLine("SAF_CHAIN_SHA256: ${snapshotSaf.chainDigestSha256}")
                             snapshotSaf.limitations.forEach { appendLine("SAF_LIMITATION: $it") }
                             appendLine("--- SAF ARTIFACTS ---")
@@ -876,6 +1034,7 @@ class MainActivity : AppCompatActivity() {
                     setLiveTranslation("لم يُعثر على ملفات تقارير لنسخها")
                     appendLog("DL_EXPORT :: NO REPORT FILES FOUND")
                 } else {
+                    tvExportPill.text = "تم التصدير: Download/Hardem_Exports"
                     setLiveTranslation("تم حفظ التقارير في Download/Hardem_Exports")
                     appendLog("DL_EXPORT :: SAVED -> Download/Hardem_Exports/${saved.joinToString(", ")}")
                 }
@@ -889,6 +1048,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun roundedBox(fillColor: Int, strokeColor: Int, radiusPx: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(fillColor)
+            setStroke(dp(1), strokeColor)
+            cornerRadius = radiusPx.toFloat()
+        }
+
     private fun updateClustersText() {
         tvClusters.text = "[ JPG: $jpgCount ]  [ PNG: $pngCount ]  [ MP4: $mp4Count ]  [ PDF: $pdfCount ]  [ ZIP: $zipCount ]"
     }
@@ -898,11 +1065,6 @@ class MainActivity : AppCompatActivity() {
         logLines.addLast(line)
         tvLogStream.text = logLines.joinToString("\n") + "\n"
         logScrollView.post { logScrollView.fullScroll(View.FOCUS_DOWN) }
-    }
-
-    private fun hairline(color: Int): View = View(this).apply {
-        setBackgroundColor(color)
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
     }
 
     private fun dp(value: Int): Int =
@@ -918,7 +1080,7 @@ class MainActivity : AppCompatActivity() {
         private val cellEnergy = FloatArray(16 * 6)
 
         private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1D232C")
+            color = Color.parseColor("#232B36")
             strokeWidth = 1.5f
             style = Paint.Style.STROKE
         }
@@ -936,14 +1098,6 @@ class MainActivity : AppCompatActivity() {
         }
         private val hitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E5A93C")
-            style = Paint.Style.FILL
-        }
-        private val exportTrailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#665B9BD5")
-            style = Paint.Style.FILL
-        }
-        private val exportHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#7CC4FA")
             style = Paint.Style.FILL
         }
 
@@ -1007,13 +1161,9 @@ class MainActivity : AppCompatActivity() {
                     if (energy > 0.05f) {
                         val left = c * cellW
                         val top = r * cellH
-                        val paint = if (isExportPipe) {
-                            if (idx == cursorIndex) exportHeadPaint else exportTrailPaint
-                        } else {
-                            if (idx == cursorIndex) headPaint else trailPaint
-                        }
-                        paint.alpha = (energy * (if (isExportPipe) 170 else 210)).toInt().coerceIn(20, 235)
-                        canvas.drawRect(left + 1f, top + 1f, left + cellW - 1f, top + cellH - 1f, paint)
+                        val paint = if (idx == cursorIndex) headPaint else trailPaint
+                        paint.alpha = (energy * (if (isExportPipe) 150 else 215)).toInt().coerceIn(20, 235)
+                        canvas.drawRect(left + 2f, top + 2f, left + cellW - 2f, top + cellH - 2f, paint)
                     }
                 }
             }
